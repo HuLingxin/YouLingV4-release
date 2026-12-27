@@ -1,0 +1,28 @@
+# ================= 必需依赖（运行时） =================
+# Python 3.10-3.12 required (install from python.org and check "Add Python to PATH")
+# 版本锁定为 V4.1.7 发布前实测通过的一组（含 Qt 运行时与 sip）；
+# pandas / numpy 取「仍支持 Python 3.10 的最后版本」：pandas 3.x、numpy 2.3+ 需要 Python >= 3.11。
+# 全是上界开放的 >= 时，新机器会拉到当天最新的大版本（pandas 3.x / numpy 2.x 等），
+# 本仓库未改一行代码也可能启动即崩；升级依赖请先跑全量测试再改这里的版本号。
+PyQt5==5.15.11
+PyQt5-Qt5==5.15.2
+PyQt5-sip==12.19.0
+pyqtgraph==0.14.0
+pandas==2.3.3
+numpy==2.2.6
+mootdx==0.11.7
+pytdx==1.72
+eltdx==3.3.8
+APScheduler==3.11.3
+pypinyin==0.55.0
+python-dateutil==2.9.0.post0
+tzlocal==5.4.4
+
+# ================= 可选依赖 =================
+# MiniQMT 数据源：设置中切换后使用；需安装迅投 QMT 客户端（xtdata 随客户端提供）
+# xtquant (MiniQMT optional; requires QMT client installed, do not install directly)
+# tdxrs (Rust) 数据源：预留槽位，暂未启用（engine/downloader.py）
+# tdxrs
+
+# ================= 开发/测试依赖 =================
+# pytest（运行 tests/ 需要）：pip install -r requirements-dev.txt

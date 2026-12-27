@@ -1,0 +1,80 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+.env
+venv/
+
+# IDE
+.vscode/
+.idea/
+
+# 数据 (不提交)
+market_data/vipdoc/
+market_data/*.day
+market_data/*.json
+market_data/*.csv
+market_data/*.lc5
+market_data/*.dat
+
+# 分析缓存
+data/fear_greed/*.json
+# 贪恐指数 V2（实验模块，可整体回滚；与 data/fear_greed 同口径：运行期产物不提交）
+data/emotion/
+# 概念板块追踪（实验模块，可整体回滚；同 data/emotion：板块缓存与每日流水不提交）
+data/concept/
+data_analysis/
+
+# 临时文件
+tmp/
+temp/
+_temp_*.py
+*.tmp
+
+# 日志
+logs/
+crash.log
+
+# 发布产物
+dist/
+
+# TDX 服务器池状态
+data/tdx_servers.json
+market_data/
+strategies/*/watchlist.json
+data/holidays_cache.json
+
+# 调试残留（诊断脚本/截图）
+_cap.py
+_cap_out.txt
+_diag_run.py
+_diag_out.txt
+_probe_blank.py
+_probe_real.py
+_win_probe.png
+_full_grab.png
+_preview3.png
+_screen_now.png
+_virtual_now.png
+probe_central.png
+# 成交排行运行时缓存
+data/turnover_industry.json
+data/turnover_industry_fallback.json
+
+# 用户设置（含明文 token，不提交）
+data/settings.ini
+data/settings.ini.tmp
+
+# TDX 服务器池备份
+data/tdx_servers.json.bak
+
+# 策略本地标注数据
+strategies/*/annotations/*.json
+
+# 一键更新：用户放进来的更新包与安装清单
+data/installed_files.json
+updates/*.zip
+
+# 网络出口记忆（按域名记住"哪条路能通"；换机/换网会自动重建）
+data/net_profile.json
