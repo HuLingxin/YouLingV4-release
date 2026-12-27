@@ -12,6 +12,7 @@ from PyQt5.QtWidgets import (QCheckBox, QComboBox, QDateEdit, QHBoxLayout,
 from domain.calendar import is_trade_day
 from domain.stock import Signal
 from engine import daily_push
+from ui.nav_table import _NavTable, finish_table_fill
 from ui.safe_worker import SafeWorker
 from ui.utils import disable_selector_wheel, scaled_size
 
@@ -148,13 +149,16 @@ class DailyPushPanel(QWidget):
         bar.addWidget(self._close_btn)
         lay.addLayout(bar)
 
-        self._table = QTableWidget(0, 7)
+        self._table = _NavTable(0, 7)
         self._table.setHorizontalHeaderLabels(
             ["代码", "名称", "板块", "策略", "日期", "三日收益", "评分"])
         self._table.verticalHeader().setVisible(False)
         self._table.setSelectionBehavior(QTableWidget.SelectRows)
         self._table.setEditTriggers(QTableWidget.NoEditTriggers)
         self._table.cellClicked.connect(self._on_cell_clicked)
+        # 滚轮只滚动列表；Ctrl+滚轮逐只换股；回车/→ 打开 K 线
+        self._table.navActivated.connect(self._on_nav_activated)
+        self._table.navPreview.connect(self._on_nav_activated)
         lay.addWidget(self._table, 1)
 
         self._mode.currentIndexChanged.connect(self._on_mode_changed)
@@ -220,6 +224,7 @@ class DailyPushPanel(QWidget):
         self._maybe_backfill()
 
     def _render(self, records):
+        self._table.setSortingEnabled(False)      # 逐行插入期间不能被排序打乱
         self._table.setRowCount(0)
         host = self.host
         name_map = host._current_name_map()
@@ -248,6 +253,7 @@ class DailyPushPanel(QWidget):
                 fwd_items[(code, date_str)] = item
             self._table.setItem(row, 5, item)
             self._table.setItem(row, 6, self._center(host._format_score(rec.get("score"))))
+        finish_table_fill(self._table)            # 数值列按真值排 + 表头点击排序
         host._request_fwd_async(fwd_missing, {"numeric": False, "items": fwd_items})
         mode = self._mode.currentData()
         if mode == "summary" and records:
@@ -340,10 +346,14 @@ class DailyPushPanel(QWidget):
         if not isinstance(rec, dict):
             return
         sig = Signal(code=rec.get("code", ""), name=rec.get("name", ""),
-                     date=rec.get("date", ""), tag=rec.get("tag", ""),
-                     market=rec.get("market", ""),
-                     meta={"strategy": rec.get("strategy", "")})
+                      date=rec.get("date", ""), tag=rec.get("tag", ""),
+                      market=rec.get("market", ""),
+                      meta={"strategy": rec.get("strategy", "")})
         self.host._show_kline(rec.get("code", ""), rec.get("name", ""), sig=sig)
+
+    def _on_nav_activated(self, _table, row):
+        """Ctrl+滚轮换选中 / 回车：打开该行股票的 K 线（与点击同一套逻辑）。"""
+        self._on_cell_clicked(row, 0)
 
     def refresh_if_relevant(self):
         mode = self._mode.currentData()

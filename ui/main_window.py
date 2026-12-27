@@ -35,6 +35,8 @@ from ui.kline_widget import KLineWidget
 from ui.kline_loader import (RealtimeOverlay, RT_MERGE_WINDOW, RT_OVERLAY_LIMIT,
                              merge_realtime_row)
 from ui.utils import scaled_size, fs, disable_scroll_on_selectors
+from ui.nav_table import (_NavTable, NumericItem,  # 中栏/弹窗股票表格的滚轮与键盘导航
+                          finish_table_fill)
 from ui.fieldset import FieldsetGroupBox
 from ui.theme import _tokens as theme_tokens
 from ui.search_dialog import SearchDialog
@@ -57,17 +59,6 @@ def _normalize_watchlist_payload(data):
 
 
 # ── 数值排序辅助 ──
-class NumericItem(QTableWidgetItem):
-    def __init__(self, text, value):
-        super().__init__(text)
-        self._value = value
-    def __lt__(self, other):
-        if isinstance(other, NumericItem):
-            return self._value < other._value
-        return super().__lt__(other)
-
-# ========== 工作线程 ==========
-
 class ScanWorker(SafeWorker):
     sig_log = pyqtSignal(str)
     sig_progress = pyqtSignal(int, int, str)
@@ -492,54 +483,6 @@ class _StatusWorker(SafeWorker):
             f"选股结果: {self._n_signals} 只",
         ]
         self.sig_done.emit("\n".join(lines))
-
-
-class _NavTable(QTableWidget):
-    """中栏表格导航：滚轮/↑↓ 在行间移动选中行，回车/→ 打开该行股票的 K 线。
-
-    滚轮不再滚动列表内容——中栏列表通常不长，用滚轮直接「换一只股票」更顺手；
-    ↑↓ 与滚轮等价，回车（或 →）打开右侧 K 线。
-    """
-
-    navActivated = pyqtSignal(object, int)      # (table, row)
-
-    def step_row(self, step: int) -> None:
-        n = self.rowCount()
-        if n <= 0:
-            return
-        cur = self.currentRow()
-        if cur < 0:
-            cur = 0 if step > 0 else n - 1
-        else:
-            cur = max(0, min(n - 1, cur + step))
-        self.setCurrentCell(cur, max(0, self.currentColumn()))
-        self.selectRow(cur)
-        item = self.item(cur, 0)
-        if item is not None:
-            self.scrollToItem(item)
-
-    def wheelEvent(self, event):
-        dy = event.angleDelta().y() or event.pixelDelta().y()
-        if dy and self.rowCount() > 0:
-            self.step_row(1 if dy < 0 else -1)
-            event.accept()
-            return
-        super().wheelEvent(event)
-
-    def keyPressEvent(self, event):
-        key = event.key()
-        if key == Qt.Key_Down:
-            self.step_row(1)
-            return
-        if key == Qt.Key_Up:
-            self.step_row(-1)
-            return
-        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Right):
-            row = self.currentRow()
-            if row >= 0:
-                self.navActivated.emit(self, row)
-            return
-        super().keyPressEvent(event)
 
 
 class MainWindow(QMainWindow):
@@ -2631,26 +2574,26 @@ class MainWindow(QMainWindow):
         if variant == "primary":
             q = (f"QPushButton {{ background: {tp['selected']}; color: {tp['on_primary']};"
                  f" border: 1px solid {foc}; border-radius: {rad}px; padding: 0 14px;"
-                 f" font-size: 13px; font-weight: bold; }}"
+                 f" font-size: 14px; font-weight: bold; }}"
                  f"QPushButton:hover {{ background: {tp['info_hover']}; }}")
         elif variant == "prominent":
             q = (f"QPushButton {{ background: {bg}; color: {fg};"
                  f" border: 1px solid {tp['border_strong']}; border-radius: {rad}px;"
-                 f" padding: 0 12px; font-size: 13px; font-weight: bold; }}"
+                 f" padding: 0 12px; font-size: 14px; font-weight: bold; }}"
                  f"QPushButton:hover {{ background: {hov}; border-color: {foc}; }}")
         elif variant == "sched_on":
             q = (f"QPushButton {{ background: {tp['selected']}; color: {tp['on_primary']};"
                  f" border: 1px solid {foc}; border-radius: {rad}px; padding: 0 12px;"
-                 f" font-size: 13px; font-weight: bold; }}"
+                 f" font-size: 14px; font-weight: bold; }}"
                  f"QPushButton:hover {{ background: {tp['info_hover']}; }}")
         elif variant == "sched_off":
             q = (f"QPushButton {{ background: {tp['warn']}; color: {tp['on_primary']};"
                  f" border: 1px solid {tp['warn']}; border-radius: {rad}px; padding: 0 12px;"
-                 f" font-size: 13px; font-weight: bold; }}"
+                 f" font-size: 14px; font-weight: bold; }}"
                  f"QPushButton:hover {{ background: {tp['warn']}; }}")
         else:
             q = (f"QPushButton {{ background: {bg}; color: {fg}; border: 1px solid {bd};"
-                 f" border-radius: {rad}px; padding: 0 12px; font-size: 13px; }}"
+                 f" border-radius: {rad}px; padding: 0 12px; font-size: 14px; }}"
                  f"QPushButton:hover {{ background: {hov}; border-color: {foc}; }}")
         return self._scale_qss(q, fs_pct) if fs_pct else q
 
@@ -2685,15 +2628,15 @@ class MainWindow(QMainWindow):
         if cb:
             cb.setStyleSheet(self._scale_qss(
                 f"QComboBox {{ background: {bg}; color: {fg}; border: 1px solid {bd};"
-                f" border-radius: {rad}px; padding: 0 8px; font-size: 13px; }}"
+                f" border-radius: {rad}px; padding: 0 8px; font-size: 14px; }}"
                 f"QComboBox QAbstractItemView {{ background: {bg}; color: {fg}; }}", fs_pct))
         de = getattr(self, "_scan_date", None)
         if de:
             de.setStyleSheet(self._scale_qss(
                 f"QDateEdit {{ background: {bg}; color: {fg}; border: 1px solid {bd};"
-                f" border-radius: {rad}px; padding: 0 8px; font-size: 13px; }}", fs_pct))
+                f" border-radius: {rad}px; padding: 0 8px; font-size: 14px; }}", fs_pct))
         for lbl in getattr(self, "_src_labels", {}).values():
-            lbl.setStyleSheet(self._scale_qss(f"color: {fg}; font-size: 13px;", fs_pct))
+            lbl.setStyleSheet(self._scale_qss(f"color: {fg}; font-size: 14px;", fs_pct))
         # eltdx 指示器做成与「检测」按钮同尺寸同底色描边，视觉对齐
         sb = getattr(self, "_src_box", None)
         if sb:
@@ -2741,9 +2684,9 @@ class MainWindow(QMainWindow):
             sb.setSpacing(6)
             dot = QLabel("●")
             dot.setToolTip(f"{show}: 未检测")
-            dot.setStyleSheet("color: #8b949e; font-size: 13px; font-weight: bold;")
+            dot.setStyleSheet("color: #8b949e; font-size: 14px; font-weight: bold;")
             lbl = QLabel(show)
-            lbl.setStyleSheet("font-size: 13px;")
+            lbl.setStyleSheet("font-size: 14px;")
             self._src_indicators[show] = dot
             self._src_labels[show] = lbl
             self._src_box = src_box
@@ -2934,6 +2877,7 @@ class MainWindow(QMainWindow):
         self._scan_table.setSortingEnabled(True)
         self._scan_table.cellClicked.connect(self._on_stock_clicked)
         self._scan_table.navActivated.connect(self._on_nav_activated)
+        self._scan_table.navPreview.connect(self._on_nav_preview)
         self._scan_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self._scan_table.customContextMenuRequested.connect(self._on_table_context_menu)
         # 默认居中对齐
@@ -3990,6 +3934,7 @@ class MainWindow(QMainWindow):
         w.verticalHeader().setVisible(False)
         w.cellClicked.connect(self._on_stock_clicked)
         w.navActivated.connect(self._on_nav_activated)
+        w.navPreview.connect(self._on_nav_preview)
         # 表头点击排序（数值列用 NumericItem，按真实值排而不是按文本）
         w.setSortingEnabled(True)
         w.setContextMenuPolicy(Qt.CustomContextMenu)
@@ -4180,56 +4125,9 @@ class MainWindow(QMainWindow):
         item.setTextAlignment(Qt.AlignCenter)
         return item
 
-    # ── 表头点击排序（数值列按真实值，而不是按文本） ──
-    _NUMERIC_HEADERS = {"编号", "代码", "涨幅%", "三日收益", "三日涨跌幅", "评分", "评分值"}
-
-    @staticmethod
-    def _parse_number(text):
-        """把单元格文本转成可比较的数字；转不了返回 None。"""
-        s = str(text or "").strip().replace(",", "").replace("%", "").replace("＋", "")
-        if not s or s in ("—", "--", "-", "None"):
-            return None
-        try:
-            return float(s)
-        except ValueError:
-            return None
-
-    def _numericize_column(self, table, col: int, missing: float = -1e9) -> None:
-        """把某列单元格换成 NumericItem，保留文本、UserRole、对齐与红绿配色。"""
-        for r in range(table.rowCount()):
-            it = table.item(r, col)
-            if it is None:
-                continue
-            text = it.text()
-            val = self._parse_number(text)
-            new = NumericItem(text, val if val is not None else missing)
-            new.setTextAlignment(it.textAlignment() or Qt.AlignCenter)
-            try:
-                role = it.data(Qt.UserRole)
-                if role is not None:
-                    new.setData(Qt.UserRole, role)
-                new.setForeground(it.foreground())
-                new.setBackground(it.background())
-            except Exception:
-                pass
-            table.setItem(r, col, new)
-
+    # ── 表头点击排序：实现见 ui/nav_table.py（各表格共用） ──
     def _finish_table_fill(self, table, numeric_cols=None) -> None:
-        """填充结束后：数值列转 NumericItem，再打开表头点击排序。
-
-        默认按表头文字判断哪些列是数字（代码/涨幅%/三日收益/评分…），
-        其余按文本排（日期 YYYY-MM-DD 的字典序与时间顺序一致）。
-        """
-        if numeric_cols is None:
-            numeric_cols = []
-            hdr = table.horizontalHeader()
-            for c in range(table.columnCount()):
-                item = table.horizontalHeaderItem(c)
-                if item is not None and item.text() in self._NUMERIC_HEADERS:
-                    numeric_cols.append(c)
-        for c in numeric_cols:
-            self._numericize_column(table, c)
-        table.setSortingEnabled(True)
+        finish_table_fill(table, numeric_cols)
 
     @staticmethod
     def _format_score(score):
@@ -5652,6 +5550,15 @@ class MainWindow(QMainWindow):
 
     def _on_nav_activated(self, tbl, row):
         """中栏表格里按回车/→：打开当前行股票的 K 线（与点击同一套逻辑）。"""
+        self._open_row_stock(tbl, row)
+
+    def _on_nav_preview(self, tbl, row):
+        """Ctrl+滚轮换选中：日志留痕（便于排查滚轮事件是否真的到达），并联动 K 线。"""
+        try:
+            code = tbl.item(row, 0).text() if tbl.item(row, 0) else ""
+        except Exception:
+            code = ""
+        self._log(f"[中栏] Ctrl+滚轮 选中第 {row + 1} 行 {code}")
         self._open_row_stock(tbl, row)
 
     def _open_row_stock(self, tbl, row):

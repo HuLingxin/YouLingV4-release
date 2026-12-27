@@ -118,6 +118,7 @@ ui/kline_loader.py
 ui/kline_widget.py
 ui/main_window.py
 ui/minute_kline_dialog.py
+ui/nav_table.py
 ui/overview_card.py
 ui/plot_settings.py
 ui/safe_worker.py

@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
 
 from engine.turnover_ranking import is_trading_session, PERIOD_SESSIONS
 from engine.app_settings import INI_FORMAT, INI_PATH
+from ui.nav_table import _NavTable, finish_table_fill
 
 MARKET_HEADERS = ["排名", "代码", "名称", "现价", "涨跌幅%", "区间成交额(亿)",
                   "区间涨跌幅%", "行业"]
@@ -150,13 +151,16 @@ class TurnoverView(QWidget):
         row2.addWidget(self._btn_refresh)
         lay.addLayout(row2)
 
-        self._table = QTableWidget()
+        self._table = _NavTable()
         self._table.setEditTriggers(QAbstractItemView.NoEditTriggers)
         self._table.setSelectionBehavior(QAbstractItemView.SelectRows)
         self._table.setSelectionMode(QAbstractItemView.SingleSelection)
         self._table.setAlternatingRowColors(True)
         self._table.verticalHeader().setVisible(False)
         self._table.itemDoubleClicked.connect(self._on_double)
+        # 滚轮只滚动列表；Ctrl+滚轮逐只换股/换行业；回车/→ 打开
+        self._table.navActivated.connect(self._on_nav_activated)
+        self._table.navPreview.connect(self._on_nav_activated)
         hh = self._table.horizontalHeader()
         hh.setSectionResizeMode(QHeaderView.Interactive)
         hh.setDefaultAlignment(Qt.AlignCenter)
@@ -315,6 +319,7 @@ class TurnoverView(QWidget):
         table = self._table
         payload = self._payload
         table.blockSignals(True)
+        table.setSortingEnabled(False)        # 填充期间不能被表头排序打乱
         try:
             headers, rows = [], []
             is_industry = False
@@ -346,6 +351,7 @@ class TurnoverView(QWidget):
                             _fmt_num(r.get("pct_range"), signed=True), r.get("industry", "")]
                     self._fill_row(table, i, vals, pct_cols={4, 6})
             self._relayout_columns()
+            finish_table_fill(table)          # 数值列按真值排 + 表头点击排序
         finally:
             table.blockSignals(False)
 
@@ -457,8 +463,17 @@ class TurnoverView(QWidget):
             QTimer.singleShot(0, self._relayout_columns)
 
     def _on_double(self, item):
-        row = item.row()
+        self._open_row(item.row())
+
+    def _on_nav_activated(self, _table, row):
+        """Ctrl+滚轮换选中 / 回车：与双击同样打开（个股看 K 线、行业进下钻）。"""
+        self._open_row(row)
+
+    def _open_row(self, row: int):
+        """按当前模式打开一行：行业模式进入行业个股，个股模式发射看 K 线信号。"""
         table = self._table
+        if row < 0 or row >= table.rowCount():
+            return
         if self._mode == "industry":
             name_item = table.item(row, 1)
             if name_item:

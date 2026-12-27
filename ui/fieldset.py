@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Lightweight fieldset-style group box with a true title gap in the border."""
 from PyQt5.QtCore import Qt, QRectF
 from PyQt5.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
@@ -21,10 +21,10 @@ class FieldsetGroupBox(QFrame):
         self._background_color = None
 
         self._title_font = QFont()
-        self._title_font.setPixelSize(max(1, 14))
+        self._title_font.setPixelSize(max(1, 15))
         self._title_font.setBold(True)
         self._content_font = QFont()
-        self._content_font.setPixelSize(max(1, 13))
+        self._content_font.setPixelSize(max(1, 14))
 
         self.setFrameShape(QFrame.NoFrame)
         self.setAutoFillBackground(False)
