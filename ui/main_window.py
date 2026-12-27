@@ -494,6 +494,54 @@ class _StatusWorker(SafeWorker):
         self.sig_done.emit("\n".join(lines))
 
 
+class _NavTable(QTableWidget):
+    """中栏表格导航：滚轮/↑↓ 在行间移动选中行，回车/→ 打开该行股票的 K 线。
+
+    滚轮不再滚动列表内容——中栏列表通常不长，用滚轮直接「换一只股票」更顺手；
+    ↑↓ 与滚轮等价，回车（或 →）打开右侧 K 线。
+    """
+
+    navActivated = pyqtSignal(object, int)      # (table, row)
+
+    def step_row(self, step: int) -> None:
+        n = self.rowCount()
+        if n <= 0:
+            return
+        cur = self.currentRow()
+        if cur < 0:
+            cur = 0 if step > 0 else n - 1
+        else:
+            cur = max(0, min(n - 1, cur + step))
+        self.setCurrentCell(cur, max(0, self.currentColumn()))
+        self.selectRow(cur)
+        item = self.item(cur, 0)
+        if item is not None:
+            self.scrollToItem(item)
+
+    def wheelEvent(self, event):
+        dy = event.angleDelta().y() or event.pixelDelta().y()
+        if dy and self.rowCount() > 0:
+            self.step_row(1 if dy < 0 else -1)
+            event.accept()
+            return
+        super().wheelEvent(event)
+
+    def keyPressEvent(self, event):
+        key = event.key()
+        if key == Qt.Key_Down:
+            self.step_row(1)
+            return
+        if key == Qt.Key_Up:
+            self.step_row(-1)
+            return
+        if key in (Qt.Key_Return, Qt.Key_Enter, Qt.Key_Right):
+            row = self.currentRow()
+            if row >= 0:
+                self.navActivated.emit(self, row)
+            return
+        super().keyPressEvent(event)
+
+
 class MainWindow(QMainWindow):
 
     sig_log = pyqtSignal(str)
@@ -2870,7 +2918,7 @@ class MainWindow(QMainWindow):
         lay.addWidget(self._tag_row_widget)
 
         # ── 表格 ──
-        self._scan_table = QTableWidget(0, 9)
+        self._scan_table = _NavTable(0, 9)
         self._scan_table.setHorizontalHeaderLabels(
             ["编号", "代码", "名称", "板块", "标签", "市场", "涨幅%", "三日收益", "评分"])
         hdr = self._scan_table.horizontalHeader()
@@ -2885,6 +2933,7 @@ class MainWindow(QMainWindow):
         self._scan_table.setAlternatingRowColors(True)
         self._scan_table.setSortingEnabled(True)
         self._scan_table.cellClicked.connect(self._on_stock_clicked)
+        self._scan_table.navActivated.connect(self._on_nav_activated)
         self._scan_table.setContextMenuPolicy(Qt.CustomContextMenu)
         self._scan_table.customContextMenuRequested.connect(self._on_table_context_menu)
         # 默认居中对齐
@@ -3918,7 +3967,7 @@ class MainWindow(QMainWindow):
 
     def _build_wl_table(self, columns=5, table_key=None):
         """Build bottom shared panel table; analysis uses a 7-column variant."""
-        w = QTableWidget(0, columns)
+        w = _NavTable(0, columns)
         if columns == 7 and table_key == "analysis":
             w.setHorizontalHeaderLabels(["代码", "名称", "板块", "策略", "日期", "三日收益", "评分"])
             hdr = w.horizontalHeader()
@@ -3940,6 +3989,9 @@ class MainWindow(QMainWindow):
         w.setAlternatingRowColors(True)
         w.verticalHeader().setVisible(False)
         w.cellClicked.connect(self._on_stock_clicked)
+        w.navActivated.connect(self._on_nav_activated)
+        # 表头点击排序（数值列用 NumericItem，按真实值排而不是按文本）
+        w.setSortingEnabled(True)
         w.setContextMenuPolicy(Qt.CustomContextMenu)
         w.customContextMenuRequested.connect(self._on_table_context_menu)
         w.setStyleSheet("QTableWidget::item { text-align: center; }")
@@ -4128,6 +4180,57 @@ class MainWindow(QMainWindow):
         item.setTextAlignment(Qt.AlignCenter)
         return item
 
+    # ── 表头点击排序（数值列按真实值，而不是按文本） ──
+    _NUMERIC_HEADERS = {"编号", "代码", "涨幅%", "三日收益", "三日涨跌幅", "评分", "评分值"}
+
+    @staticmethod
+    def _parse_number(text):
+        """把单元格文本转成可比较的数字；转不了返回 None。"""
+        s = str(text or "").strip().replace(",", "").replace("%", "").replace("＋", "")
+        if not s or s in ("—", "--", "-", "None"):
+            return None
+        try:
+            return float(s)
+        except ValueError:
+            return None
+
+    def _numericize_column(self, table, col: int, missing: float = -1e9) -> None:
+        """把某列单元格换成 NumericItem，保留文本、UserRole、对齐与红绿配色。"""
+        for r in range(table.rowCount()):
+            it = table.item(r, col)
+            if it is None:
+                continue
+            text = it.text()
+            val = self._parse_number(text)
+            new = NumericItem(text, val if val is not None else missing)
+            new.setTextAlignment(it.textAlignment() or Qt.AlignCenter)
+            try:
+                role = it.data(Qt.UserRole)
+                if role is not None:
+                    new.setData(Qt.UserRole, role)
+                new.setForeground(it.foreground())
+                new.setBackground(it.background())
+            except Exception:
+                pass
+            table.setItem(r, col, new)
+
+    def _finish_table_fill(self, table, numeric_cols=None) -> None:
+        """填充结束后：数值列转 NumericItem，再打开表头点击排序。
+
+        默认按表头文字判断哪些列是数字（代码/涨幅%/三日收益/评分…），
+        其余按文本排（日期 YYYY-MM-DD 的字典序与时间顺序一致）。
+        """
+        if numeric_cols is None:
+            numeric_cols = []
+            hdr = table.horizontalHeader()
+            for c in range(table.columnCount()):
+                item = table.horizontalHeaderItem(c)
+                if item is not None and item.text() in self._NUMERIC_HEADERS:
+                    numeric_cols.append(c)
+        for c in numeric_cols:
+            self._numericize_column(table, c)
+        table.setSortingEnabled(True)
+
     @staticmethod
     def _format_score(score):
         """评分仅展示四舍五入后的整数，无评分保留占位符。"""
@@ -4195,10 +4298,21 @@ class MainWindow(QMainWindow):
         self._analysis_month_btn = QPushButton("扫描本月交易日")
         self._analysis_month_btn.setFixedHeight(28)
         self._analysis_month_btn.clicked.connect(self._on_analysis_scan_month)
+        self._analysis_month_btn.setToolTip(
+            "按当前策略逐个交易日扫描并归档。默认「补缺」：已归档的日期会跳过；\n"
+            "想按当前策略重算整月，勾上右边的「全量重扫」。")
         row2.addWidget(self._analysis_month_btn)
+        self._analysis_month_force_chk = QCheckBox("全量重扫")
+        self._analysis_month_force_chk.setFixedHeight(28)
+        self._analysis_month_force_chk.setToolTip(
+            "勾选后忽略已有归档，把本月每个交易日都按当前策略重新扫描并覆盖归档。\n"
+            "（不勾时只补没扫过的日期——这也是「点了一下很快就完成」的常见原因）")
+        row2.addWidget(self._analysis_month_force_chk)
         self._analysis_month_sum_btn = QPushButton("本月汇总")
         self._analysis_month_sum_btn.setFixedHeight(28)
         self._analysis_month_sum_btn.clicked.connect(self._on_analysis_month_summary)
+        self._analysis_month_sum_btn.setToolTip(
+            "读取本月已归档的分析结果汇总成表，不会重新计算。")
         row2.addWidget(self._analysis_month_sum_btn)
         self._analysis_month_cancel_btn = QPushButton("取消")
         self._analysis_month_cancel_btn.setVisible(False)
@@ -4465,9 +4579,16 @@ class MainWindow(QMainWindow):
         sname = self._analysis_panel_strategy()
         strategy = self._strategies.get(sname) if sname else None
         if not strategy:
+            self._log(f"[分析] 扫描本月交易日：没有找到策略「{sname or '（未选择）'}」，"
+                      "请先在左侧策略下拉里选择策略")
+            self._set_analysis_status(f"未选择策略，无法扫描")
+            QMessageBox.information(self, "没有可用策略",
+                                    "分析面板还没有选中策略。\n\n"
+                                    "请先在「策略」下拉框里选一个策略，再来扫描本月交易日。")
             return
         th = getattr(self, "_analysis_month_thread", None)
         if th is not None and th.isRunning():
+            self._log("[分析] 上一次本月扫描还在运行，本次点击忽略")
             return
         year = self._analysis_year_spin.value()
         month = self._analysis_month_combo.currentIndex() + 1
@@ -4475,6 +4596,10 @@ class MainWindow(QMainWindow):
         strategy_hash = self._analysis_strategy_hash(strategy)
         inconsistent = (self._analysis_month_inconsistent_dates(sname, year, month, strategy)
                         if strategy_hash else {})
+        force_all = bool(getattr(self, "_analysis_month_force_chk", None) is not None
+                         and self._analysis_month_force_chk.isChecked())
+        if force_all:
+            inconsistent = {}
         if inconsistent:
             # 紧凑确认框：日期过多时也保持小尺寸（滚动查看，不再撑满整屏）
             date_text = "、".join(
@@ -4519,6 +4644,8 @@ class MainWindow(QMainWindow):
         self._analysis_month_cancel_btn.setEnabled(True)
         self._analysis_month_progress.setText("准备中...")
         overwrite_dates = set(inconsistent)
+        if force_all:
+            self._log(f"[分析] 全量重扫 {sname} {year}-{month:02d}：本月已归档日期也会按当前策略覆盖")
         if overwrite_dates:
             self._log(f"[分析] 开始重扫 {sname} {year}-{month:02d} 的 "
                       f"{len(overwrite_dates)} 天不一致归档（保留一致归档，不整月全量重扫）...")
@@ -4527,13 +4654,16 @@ class MainWindow(QMainWindow):
 
         self._analysis_month_thread = _AnalysisMonthThread(
             self.scheduler, strategy, year, month, self._analysis_month_cancel_event,
-            strategy_hash=strategy_hash, force_overwrite=False,
+            strategy_hash=strategy_hash, force_overwrite=force_all,
             overwrite_dates=overwrite_dates)
         if self._track_task("分析本月", kind="analysis", weight=2, thread=self._analysis_month_thread) is None:
             self._analysis_month_btn.setEnabled(True)
             self._analysis_month_cancel_btn.setVisible(False)
             self._analysis_month_progress.setText("")
             self._log("[分析] 已有重任务在运行，本次扫描取消，请稍后再试")
+            QMessageBox.information(self, "正在忙",
+                                    "当前已有下载/扫描等重任务在运行，本月扫描先取消了。\n\n"
+                                    "等它跑完再点一次「扫描本月交易日」即可。")
             return
         self._analysis_month_thread.sig_log.connect(self._log)
         self._analysis_month_thread.sig_progress.connect(self._on_analysis_month_progress)
@@ -4579,6 +4709,13 @@ class MainWindow(QMainWindow):
             extra.append("空档归档重扫 {} 天".format(stats["stale"]))
         if extra:
             self._log("[分析] " + "，".join(extra))
+        # 一天都没真扫 → 把原因摆到状态栏并弹窗说明（否则「秒完成、扫描 0 天」很像是坏了）
+        reason = analysis_month_noop_reason(stats)
+        if reason:
+            self._log("[分析] " + reason.replace("\n", " "))
+            self._set_analysis_status(reason.split("\n")[0])
+            if self.isVisible() and not os.environ.get("PYTEST_CURRENT_TEST"):
+                QMessageBox.information(self, "本月没有实际扫描", reason)
         # 结果行数超限 → 提示分批/仅保留统计，避免一次加载过多拖慢界面
         hint = month_rows_hint(stats.get("total", 0))
         if hint:
@@ -4729,7 +4866,9 @@ class MainWindow(QMainWindow):
         self._wl_table.setRowCount(0)
         wl = self._watchlist
         if not wl:
+            self._finish_table_fill(self._wl_table)
             return
+        self._wl_table.setSortingEnabled(False)      # 逐行插入期间不能被排序打乱
         items = sorted(wl.items(), key=lambda x: x[0]) if isinstance(wl, dict) else [(c, "") for c in sorted(wl)]
         nm = self.provider.get_stock_name_map() if hasattr(self.provider, "get_stock_name_map") else {}
         fwd_missing = []
@@ -4750,6 +4889,7 @@ class MainWindow(QMainWindow):
                 fwd_items[(code, fwd_date)] = ret_item
             self._wl_table.setItem(row, 4, ret_item)
         self._request_fwd_async(fwd_missing, {"numeric": False, "items": fwd_items})
+        self._finish_table_fill(self._wl_table)
 
     def _run_prescreen(self):
         """展示今日预筛选结果；无缓存时按配置的多策略后台执行盘后预筛选。"""
@@ -4782,7 +4922,9 @@ class MainWindow(QMainWindow):
         self._wl_table.setRowCount(0)
         results = getattr(self, "_pre_cache", None)
         if not results:
+            self._finish_table_fill(self._wl_table)
             return
+        self._wl_table.setSortingEnabled(False)
         for sig in results:
             row = self._wl_table.rowCount()
             self._wl_table.insertRow(row)
@@ -4795,6 +4937,7 @@ class MainWindow(QMainWindow):
                 sname = self._current_strategy.name
             self._wl_table.setItem(row, 3, self._centered_item(sname))
             self._wl_table.setItem(row, 4, self._centered_item(sig.date))
+        self._finish_table_fill(self._wl_table)
 
     def _setup_inapp_crash_handler(self):
         import traceback
@@ -5353,6 +5496,7 @@ class MainWindow(QMainWindow):
         records.sort(key=lambda r: (r.get("date", ""), r.get("code", "")), reverse=True)
         self._analysis_month_view = True
         self._analysis_table.setHorizontalHeaderLabels(["代码", "名称", "板块", "策略", "日期", "三日收益", "评分"])
+        self._analysis_table.setSortingEnabled(False)     # 逐行填充期间不打乱顺序
         self._analysis_table.setRowCount(len(records))
         # 名称列取的是归档快照：若归档写入时本机名称表为空，快照里存的就是代码本身
         # （engine/scanner.py:520），显示层用当前名称表兜底，避免为此重写历史归档。
@@ -5398,6 +5542,7 @@ class MainWindow(QMainWindow):
             btn.setEnabled(True)
             btn.setText("扫描该日")
         self._request_fwd_async(fwd_missing, {"numeric": False, "items": fwd_items})
+        self._finish_table_fill(self._analysis_table)
         self._prefetch_realtime_overlay([r.get("code", "") for r in records])
 
     def _on_prev_analysis_date(self):
@@ -5419,6 +5564,7 @@ class MainWindow(QMainWindow):
         records = load_day(self._analysis_base_dir, strategy, date_str)
         self._current_analysis_records = records
         self._analysis_table.setHorizontalHeaderLabels(["代码","名称","板块","策略","日期","三日收益","评分"])
+        self._analysis_table.setSortingEnabled(False)
         self._analysis_table.setRowCount(len(records))
         # 与「本月汇总」同理：名称来自归档快照，快照里可能是代码（写入时名称表为空），
         # 显示层用当前名称表兜底；名称表整轮只取一次。
@@ -5473,6 +5619,7 @@ class MainWindow(QMainWindow):
         self._status.showMessage(f"分析模式 — {total_str}")
         self._analysis_current_date = date_str
         self._request_fwd_async(fwd_missing, {"numeric": False, "items": fwd_items})
+        self._finish_table_fill(self._analysis_table)
         self._prefetch_realtime_overlay([r.get("code", "") for r in records])
         _dates = getattr(self, "_analysis_dates", [])
         if date_str in _dates:
@@ -5501,6 +5648,13 @@ class MainWindow(QMainWindow):
 
     def _on_stock_clicked(self, row, col):
         tbl = self.sender()
+        self._open_row_stock(tbl, row)
+
+    def _on_nav_activated(self, tbl, row):
+        """中栏表格里按回车/→：打开当前行股票的 K 线（与点击同一套逻辑）。"""
+        self._open_row_stock(tbl, row)
+
+    def _open_row_stock(self, tbl, row):
         sig = None
         if tbl is self._scan_table:
             code_item = tbl.item(row, 1)
@@ -6157,6 +6311,10 @@ class MainWindow(QMainWindow):
                                  baseline_close=baseline_close,
                                  price_scale=price_scale, rt_provider=self.provider)
             self._right_bottom_stack.setCurrentWidget(panel)
+            # K 线跟着指到这一天：竖线在该日、横线在 (开盘+收盘)/2
+            kline = getattr(self, "_kline", None)
+            if kline is not None:
+                kline.focus_day(date_str)
         except Exception as e:
             self._log(f"[Minute K-line] open failed: {e}")
 
@@ -6197,6 +6355,9 @@ class MainWindow(QMainWindow):
         panel = getattr(self, "_minute_panel", None)
         if panel is not None and hasattr(panel, "stop"):
             panel.stop()
+        kline = getattr(self, "_kline", None)
+        if kline is not None:
+            kline.clear_focus()      # 关掉分时 → 收起 K 线上的定格十字线
         if stack is not None and log_area is not None:
             stack.setCurrentWidget(log_area)
 
@@ -6593,6 +6754,34 @@ class MainWindow(QMainWindow):
                 "大量小文件写入容易冲突或反复上传。")
         except Exception as e:
             self._log(f"[首次启动] 提示弹窗失败: {e}")
+
+
+def analysis_month_noop_reason(stats) -> str:
+    """本月扫描「一天都没真正扫」时，把原因讲清楚；真的扫过就返回空串。
+
+    背景：默认是「补缺」策略——已归档的日期会跳过。别人机器上如果整月早就
+    扫过，点「扫描本月交易日」会秒完成、只显示「扫描 0 天」，看起来像坏了。
+    """
+    stats = stats or {}
+    scanned = int(stats.get("scanned") or 0)
+    if scanned > 0:
+        return ""
+    error = str(stats.get("error") or "").strip()
+    if error:
+        return f"扫描过程出错，一天都没扫成：{error}"
+    skipped = int(stats.get("skipped") or 0)
+    nodata = int(stats.get("nodata") or 0)
+    total_days = int(stats.get("total_days") or 0)
+    if not total_days:
+        return "本月没有可扫描的交易日（含未来日期与非交易日）。"
+    if nodata and not skipped:
+        return (f"本月 {nodata} 个交易日的本地数据都不够（数据最新日没覆盖到），"
+                "所以全部跳过。请先做「数据维护/下载」，补齐后再扫。")
+    if skipped:
+        extra = f"，其中 {nodata} 天是本地数据不足" if nodata else ""
+        return (f"本月 {skipped} 个交易日都已有归档，按「补缺」规则全部跳过{extra}。\n"
+                "如果想按当前策略重算整月并覆盖旧归档，请勾上「全量重扫」再点一次。")
+    return "本月没有扫描到任何日期（原因未知），请查看日志。"
 
 
 def _place_window_for_maximize(window, app):

@@ -31,18 +31,36 @@ class _WheelStepFilter(QObject):
 
     图上的滚轮原本会被 pyqtgraph 当成缩放，在分时图里没什么意义；这里统一
     吞掉并发出 sig_step，由面板转发给主窗口去换日。
+
     """
 
     sig_step = pyqtSignal(int)
+    # 一格滚轮 = 120 单位；触控板一次滑动会连发很多 1~30 的小 delta，
+    # 直接按事件个数走会一次跳好几天，所以先累计、够一格才走一天。
+    _STEP_UNIT = 120
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._acc = 0
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Wheel:
             try:
-                delta = event.angleDelta().y()
+                delta = int(event.angleDelta().y())
             except Exception:
                 delta = 0
+            if not delta:
+                try:
+                    delta = int(event.pixelDelta().y()) * 8   # 触控板像素级滚动
+                except Exception:
+                    delta = 0
             if delta:
-                self.sig_step.emit(1 if delta < 0 else -1)
+                self._acc += delta
+                while abs(self._acc) >= self._STEP_UNIT:
+                    # 向下滚(负) = 后一天，向上滚(正) = 前一天
+                    forward = self._acc < 0
+                    self._acc += self._STEP_UNIT if forward else -self._STEP_UNIT
+                    self.sig_step.emit(1 if forward else -1)
             return True
         return super().eventFilter(obj, event)
 

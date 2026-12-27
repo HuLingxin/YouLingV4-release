@@ -6,7 +6,7 @@
 from pathlib import Path
 
 APP_NAME    = "有灵选股"
-APP_VERSION = "V5.0.0"
+APP_VERSION = "V5.0.1"
 ROOT_DIR    = Path(__file__).parent
 
 DATA_DIR     = ROOT_DIR / "data"

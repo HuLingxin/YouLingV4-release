@@ -288,6 +288,7 @@ class KLineWidget(QWidget):
         self._markers = []
         self._candle_item = None
         self._vol_item = None
+        self._focus_band = None
         self._settings = QSettings(INI_PATH, INI_FORMAT)
         self._save_view_timer = QTimer()
         self._save_view_timer.setSingleShot(True)
@@ -390,6 +391,74 @@ class KLineWidget(QWidget):
             if str(d).replace('-', '')[:8] == target:
                 return j
         return None
+
+    # ── 指定交易日的十字光标（分时图切日时联动） ──
+    def focus_day(self, date_str: str, center: bool = True) -> bool:
+        """把十字虚线钉在某交易日：竖线在该日，横线在 (开盘+收盘)/2，并高亮该日。
+
+        分时图里滚轮换日时由主窗口调用，让 K 线跟着指到同一天。
+        """
+        if self._df is None or self._n == 0:
+            return False
+        xi = self._find_date_index(str(date_str))
+        if xi is None:
+            return False
+        price = (float(self._np_o[xi]) + float(self._np_c[xi])) / 2.0
+        if not np.isfinite(price):
+            return False
+        self._vline_k.setPos(xi); self._vline_k.show()
+        self._hline_k.setPos(price); self._hline_k.show()
+        self._vline_vol.setPos(xi); self._vline_vol.show()
+        self._show_focus_band(xi)
+        self._focus_date = str(date_str)
+        if center:
+            self._ensure_index_visible(xi)
+        return True
+
+    def clear_focus(self) -> None:
+        """收起 focus_day 画出来的十字线与高亮（关闭分时面板时用）。"""
+        self._focus_date = ""
+        band = getattr(self, "_focus_band", None)
+        if band is not None:
+            band.hide()
+        self._vline_k.hide()
+        self._hline_k.hide()
+        self._vline_vol.hide()
+
+    def _show_focus_band(self, xi: int) -> None:
+        """该日蜡烛外框高亮：一根半透明的竖向色带。"""
+        band = getattr(self, "_focus_band", None)
+        try:
+            if band is None:
+                band = pg.LinearRegionItem(
+                    values=(xi - 0.45, xi + 0.45), orientation="vertical",
+                    movable=False, brush=pg.mkBrush(88, 166, 255, 40),
+                    pen=pg.mkPen(None))
+                band.setZValue(-6)
+                self._plot_k.addItem(band, ignoreBounds=True)
+                self._focus_band = band
+            else:
+                band.setRegion((xi - 0.45, xi + 0.45))
+                band.show()
+        except Exception:
+            pass
+
+    def _ensure_index_visible(self, xi: int) -> None:
+        """目标日不在当前视口里时，保持同样的缩放宽度把它挪进来（居中）。"""
+        try:
+            vb = self._plot_k.getViewBox()
+            lo, hi = vb.viewRange()[0]
+            if lo + 0.5 <= xi <= hi - 0.5:
+                return
+            width = max(10.0, float(hi) - float(lo))
+            half = width / 2.0
+            left = xi - half
+            right = xi + half
+            if left < -1.0:
+                left, right = -1.0, -1.0 + width
+            vb.setXRange(left, right, padding=0)
+        except Exception:
+            pass
 
     def set_loading(self, code: str, name: str):
         """显示加载态，避免点击后仍停留在上一只股票的旧图上。"""
@@ -923,6 +992,8 @@ class KLineWidget(QWidget):
         self._plot_vol.clear()
         self._markers = []
         self._limit_marker_dates = []
+        self._focus_band = None          # clear() 已连带移除，重建时再懒创建
+        self._focus_date = ""
         # clear() 会移除十字线，重新添加
         self._plot_k.addItem(self._vline_k, ignoreBounds=True)
         self._plot_k.addItem(self._hline_k, ignoreBounds=True)
