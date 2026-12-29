@@ -746,6 +746,31 @@ class DataDialog(QDialog):
             lbl.setText("区间模式：日线 " + daily + "（按起点补历史）；分钟线 " + minute
                         + "（受数据源深度限制，1分约 4~5 个月、15分约 2 年）")
 
+    # ── 分钟线周期勾选持久化（与「任务配置」共用 task/minute_download/periods）──
+    def _load_minute_period_checks(self):
+        """按已保存的周期回填勾选；没有设置时默认 1 分钟 + 15 分钟都勾。"""
+        raw = str(self._s.value("task/minute_download/periods", "1,15") or "1,15")
+        parts = {p.strip() for p in raw.replace("，", ",").split(",") if p.strip()}
+        self._minute_cb_1.setChecked("1" in parts)
+        self._minute_cb_15.setChecked("15" in parts)
+        if not (self._minute_cb_1.isChecked() or self._minute_cb_15.isChecked()):
+            self._minute_cb_1.setChecked(True)
+
+    def _on_minute_period_toggled(self, _checked=False):
+        """勾选变化立即保存（自动下载与一键维护都读同一份周期设置）。"""
+        c1 = self._minute_cb_1.isChecked()
+        c15 = self._minute_cb_15.isChecked()
+        if not (c1 or c15):
+            # 至少保留一个周期：把刚取消的那个重新勾上
+            box = self.sender()
+            if isinstance(box, QCheckBox):
+                box.blockSignals(True)
+                box.setChecked(True)
+                box.blockSignals(False)
+            return
+        periods = [str(p) for p, on in ((1, c1), (15, c15)) if on]
+        self._s.setValue("task/minute_download/periods", ",".join(periods))
+
     def _start_maintenance(self):
         """一键维护：日线→复权→指数；分钟线开关开启时先补分钟线，审查/去重顺延到其后。"""
         if getattr(self, "_maintenance_busy", False):
@@ -765,6 +790,12 @@ class DataDialog(QDialog):
         if self._adopt_running_download():
             return
         # 一键维护走后台安全的智能补全流程（下载前检查保留在“数据下载”页手动使用）
+        begin = getattr(self._mw, "_begin_maint_report", None)
+        if callable(begin):
+            try:
+                begin(self._get_data_dir())
+            except Exception:
+                pass
         self._do_download()
 
     def run_one_click_maintenance(self):
@@ -1166,6 +1197,15 @@ class DataDialog(QDialog):
             else:
                 self._mw._auto_start_minute_download()
             self._ov_status.setText("维护完成 - 分钟线已在后台继续")
+            w = getattr(self._mw, "_bg_minute_downloader", None)
+            if not (w is not None and w.isRunning()):
+                # 分钟线没跑起来（例如已有重任务顺延）→ 别等它，直接出维护报告
+                fin = getattr(self._mw, "_finish_maint_report", None)
+                if callable(fin):
+                    try:
+                        fin()
+                    except Exception:
+                        pass
         elif minute_on:
             self._ov_status.setText("维护完成 - 分钟线未自动触发，请点分钟线卡片「开始补充」")
         else:
@@ -1517,9 +1557,12 @@ class DataDialog(QDialog):
         period_row = QHBoxLayout()
         period_row.setSpacing(scaled_size(8))
         self._minute_cb_1 = QCheckBox("1分钟")
-        self._minute_cb_1.setChecked(True)
         self._minute_cb_15 = QCheckBox("15分钟")
-        self._minute_cb_15.setChecked(True)
+        # 勾选状态从 task/minute_download/periods 读回（与任务配置同一份），
+        # 改勾选立即落盘 —— 之前写死“全勾”，取消的 15 分钟关掉再开又变回勾选。
+        self._load_minute_period_checks()
+        self._minute_cb_1.toggled.connect(self._on_minute_period_toggled)
+        self._minute_cb_15.toggled.connect(self._on_minute_period_toggled)
         period_row.addWidget(self._minute_cb_1)
         period_row.addWidget(self._minute_cb_15)
         period_row.addStretch()
@@ -2184,6 +2227,13 @@ class DataDialog(QDialog):
 
     def _on_dl_finished(self, result):
         self._maintenance_busy = False
+        if getattr(self, "_maintenance_mode", False):
+            note = getattr(self._mw, "_note_maint_daily", None)
+            if callable(note):
+                try:
+                    note(result)
+                except Exception:
+                    pass
         try:
             self._maintain_btn.setEnabled(True)
         except Exception:

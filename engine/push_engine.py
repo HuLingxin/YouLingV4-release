@@ -23,10 +23,13 @@ def _pct_fmt(p):
 
 def format_results_markdown(results, title="", push_time="", fg_line=""):
     """按策略分组格式化推送内容。"""
+    # 贪恐状态块本身是多行（当日 + 前3日逐日一行）；markdown 会把单个换行折成空格，
+    # 这里给每行末尾补两个空格 = markdown 硬换行，保证「一个数字一行」。
+    fg_block = str(fg_line).replace("\n", "  \n") if fg_line else ""
     if not results:
         lines = []
-        if fg_line:
-            lines.append(fg_line)
+        if fg_block:
+            lines.append(fg_block)
             lines.append("")
         lines.append("> 今日未选出符合条件的股票")
         return "\n".join(lines)
@@ -38,8 +41,8 @@ def format_results_markdown(results, title="", push_time="", fg_line=""):
         groups.setdefault(sname, []).append(r)
 
     lines = []
-    if fg_line:
-        lines.append(fg_line)
+    if fg_block:
+        lines.append(fg_block)
         lines.append("")
     for sname, items in groups.items():
         lines.append("{}:".format(sname))

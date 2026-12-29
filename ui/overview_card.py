@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """市场总览（左栏唯一内容区，扁平原生风格，可滚动）。
 
 结构：贪恐量表 + 三大指数 + 涨跌停比例条 + Top5 概念，纵向铺满。
@@ -146,6 +146,8 @@ class _RatioBar(QWidget):
 
 class OverviewCard(QWidget):
     """左栏总览：扁平分区 + 贪恐/涨跌停原位可展开图表（复用 EmotionPanel 引擎）。"""
+
+    conceptRefreshRequested = pyqtSignal()   # 点了 Top5 概念右边的「刷新」
 
     def __init__(self, parent=None, is_dark=True, data_dir="", provider=None,
                  v1_loader=None, log_cb=None, settings=None):
@@ -296,10 +298,13 @@ class OverviewCard(QWidget):
         fg_head.setSpacing(6)
         self._fg_header_lbl = self._header("贪恐指数 V2")
         fg_head.addWidget(self._fg_header_lbl)
-        # 分数不允许被压：文字最窄时宁可隐藏后半句等级/趋势，也不能把 30.2 裁掉
-        self._fg_score = QLabel("—")
-        self._make_shrinkable(self._fg_score)
-        self._fg_score.setMinimumWidth(self._fg_score.fontMetrics().horizontalAdvance("000.0"))
+        # 分数是左栏最关键的数字：放大到 24px（不加粗），窄栏时宁可隐藏
+        # 后面的「等级·趋势」也不能把它裁掉。
+        self._fg_score = _ShrinkLabel("—")
+        # 分数不允许被压：直接给固定最小宽（按「000.0」字宽算），比 _ShrinkLabel
+        # 的 sizePolicy 更稳——窄栏时先隐藏等级文字，分数始终完整。
+        self._fg_score.setMinimumWidth(
+            self._fg_score.fontMetrics().horizontalAdvance("000.0") + 6)
         fg_head.addWidget(self._fg_score)
         self._fg_level = _ShrinkLabel("")
         self._fg_level.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
@@ -370,8 +375,23 @@ class OverviewCard(QWidget):
         lay.addWidget(self._limit_box)
         lay.addWidget(self._divider())
 
-        # Top5 概念（单列两榜）
-        lay.addWidget(self._header("Top5 概念"))
+        # Top5 概念（单列两榜）+ 右侧手动刷新
+        top_head = QHBoxLayout()
+        top_head.setSpacing(6)
+        top_head.addWidget(self._header("Top5 概念"))
+        top_head.addStretch(1)
+        self._concept_refresh_btn = QPushButton("刷新")
+        self._concept_refresh_btn.setCursor(Qt.PointingHandCursor)
+        self._concept_refresh_btn.setFixedHeight(fs(22))
+        self._concept_refresh_btn.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{self._pal()['text_muted']};"
+            f"border:none;font-size:{fs(12)}px;}}"
+            f"QPushButton:hover{{color:{self._pal()['text']};}}"
+            f"QPushButton:disabled{{color:{self._pal()['text_muted']};}}")
+        self._concept_refresh_btn.setToolTip("立即抓一次同花顺概念板块指数，刷新下面的涨幅榜/跌幅榜")
+        self._concept_refresh_btn.clicked.connect(self.conceptRefreshRequested.emit)
+        top_head.addWidget(self._concept_refresh_btn)
+        lay.addLayout(top_head)
         self._up_title = QLabel("涨幅榜")
         self._down_title = QLabel("跌幅榜")
         self._up_rows = self._add_concept_rows(lay, self._up_title)
@@ -507,7 +527,15 @@ class OverviewCard(QWidget):
         self._lim_toggle.setText("∧" if self._limit_expanded else "›")
         if self._limit_expanded and self._engine is not None:
             self._engine.refresh()
-            self._update_legends()
+        self._update_legends()
+
+    def set_concept_refreshing(self, busy: bool) -> None:
+        """Top5 概念右边的「刷新」按钮：刷新中禁用并显示「刷新中…」。"""
+        btn = getattr(self, "_concept_refresh_btn", None)
+        if btn is None:
+            return
+        btn.setEnabled(not busy)
+        btn.setText("刷新中…" if busy else "刷新")
 
     # ── 样式 ────────────────────────────────────────────────────────────
     def _apply_static_styles(self):
@@ -537,6 +565,13 @@ class OverviewCard(QWidget):
                 f"QPushButton{{background:transparent;color:{muted};border:none;"
                 f"font-size:{fs(15)}px;}}"
                 f"QPushButton:hover{{color:{pal['text']};}}")
+        rb = getattr(self, "_concept_refresh_btn", None)
+        if rb is not None:                      # 换肤时同步「刷新」按钮颜色
+            rb.setStyleSheet(
+                f"QPushButton{{background:transparent;color:{muted};border:none;"
+                f"font-size:{fs(12)}px;}}"
+                f"QPushButton:hover{{color:{pal['text']};}}"
+                f"QPushButton:disabled{{color:{muted};}}")
 
     def _color(self, key):
         return self._pal()[_PCT_COLOR.get(key, "text_muted")]
@@ -597,8 +632,13 @@ class OverviewCard(QWidget):
         fg = data.get("fear_greed") or {}
         score = fg.get("score")
         self._fg_score.setText(f"{score:.1f}" if score is not None else "—")
-        self._fg_score.setStyleSheet(
-            f"color:{fg_color};font-size:{fs(19)}px;font-weight:bold;")
+        # 关键数字放大到 24px、不加粗（用户要求）；颜色仍按情绪档位走。
+        self._fg_score.setStyleSheet(f"color:{fg_color};font-size:{fs(24)}px;")
+        # 字号是样式表给的：构造时按默认字号算的最小宽偏小，套上 24px 后必须按
+        # 当前字体的字宽重算，否则窄栏里「30.2」会被裁成半个数字。
+        self._fg_score.ensurePolished()
+        self._fg_score.setMinimumWidth(
+            self._fg_score.fontMetrics().horizontalAdvance("000.0") + 6)
         level = fg.get("level") or ""
         trend = fg.get("trend") or ""
         # 分隔点两侧不留空格：窄栏里这几个空格的宽度足够把分数挤掉
@@ -647,13 +687,14 @@ class OverviewCard(QWidget):
         up, down = int(lim.get("up") or 0), int(lim.get("down") or 0)
         lf = format_limit(lim.get("up"), lim.get("down"), lim.get("seal_rate"))
         if up or down:
+            # 家数是左栏关键数字：放大到 16px（不加粗），红涨绿跌配色不变。
             self._lim_nums.setText(
-                f'<span style="color:{pal["danger"]}">{up}</span>'
-                f'<span style="color:{muted}">/</span>'
-                f'<span style="color:{pal["success"]}">{down}</span>')
+                f'<span style="color:{pal["danger"]};font-size:{fs(16)}px">{up}</span>'
+                f'<span style="color:{muted};font-size:{fs(14)}px">/</span>'
+                f'<span style="color:{pal["success"]};font-size:{fs(16)}px">{down}</span>')
         else:
             self._lim_nums.setText("—")
-        self._lim_nums.setStyleSheet(f"font-size:{fs(13)}px;font-weight:bold;")
+        self._lim_nums.setStyleSheet("")   # 字号已写进富文本，不再整段加粗
         self._lim_seal.setText(f"封板率 {lf['seal']}")
         self._lim_seal.setStyleSheet(f"color:{muted};font-size:{fs(12)}px;")
         self._ratio.set_counts(up, down)

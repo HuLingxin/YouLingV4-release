@@ -1140,6 +1140,23 @@ def _collect_gap_weekdays(dates: list) -> set:
     return missing
 
 
+def _suspend_excused(slist: dict, code: str, last: str, target: str) -> bool:
+    """最后一条记录早于目标日、且其间缺的交易日都在停牌豁免冷却期内 → 视作停牌。
+
+    这类股票（长期停牌/退市）源端本来就没有数据，每次维护都重试只是白跑：
+    下载失败后会把缺失日期写进 suspension_skip.json（3 天后可重试），这里据它跳过。
+    """
+    if not last or not target or last >= target:
+        return False
+    missing = _collect_gap_weekdays([last, target])
+    if not missing:
+        return False
+    cutoff = time.time() - _SUSPENSION_RETRY_S
+    cs = (slist or {}).get(code) or {}
+    return all(isinstance(cs.get(d), (int, float)) and cs.get(d) >= cutoff
+               for d in missing)
+
+
 def _has_recent_weekday_gap(existing: dict) -> bool:
     """检查已有数据的最近 15 条记录中是否有工作日断档（如 26->28 缺 27）。"""
     tail = sorted(existing.keys(), reverse=True)[:15]
@@ -1467,8 +1484,10 @@ class DownloadEngine:
         """扫描本地 .day 文件，返回统计信息；target_date 可覆盖目标交易日。"""
         total = 0
         behind = 0
+        excused = 0
         latest = ""
         target = target_date or _last_trade_date()
+        slist = _load_suspension_list(self.data_dir)
 
         self._log(f"扫描数据目录: {self.data_dir}")
         if not os.path.isdir(self.data_dir):
@@ -1502,17 +1521,23 @@ class DownloadEngine:
                             if lt > latest:
                                 latest = lt
                             if lt < target:
-                                behind += 1
+                                if _suspend_excused(slist, code, lt, target):
+                                    excused += 1     # 长期停牌：已记豁免，不再每次重试
+                                else:
+                                    behind += 1
                 except Exception:
                     pass
             mkt_counts[mkt] = total - sum(mkt_counts.values())
         if mkt_counts:
             counts_str = ", ".join(f"{k}:{v}" for k, v in mkt_counts.items())
             self._log(f"本地数据: {counts_str}, 合计 {total} 只, 最新 {latest or '无'}, 滞后 {behind} 只, 目标 {target}")
+            if excused:
+                self._log(f"停牌豁免: {excused} 只（源端无数据，冷却期内不再重试）")
 
         return {
             "total": total,
             "behind": behind,
+            "excused": excused,
             "latest": latest or "无数据",
             "target": target,
         }
@@ -1653,10 +1678,12 @@ class DownloadEngine:
             health = self._observe_workers(
                 "日线", attempted, fail,
                 self._timeout_failures, self._write_failures)
+            internal_retry = None
             if not self._stop.is_set() and attempted > 0 and fail / attempted > 0.3:
                 self._log("high fail rate (%d/%d), rotate source, retrying..." % (fail, attempted))
                 self._rotate_source()
                 retry_r = self.retry_failed(fail_codes, end_date)
+                internal_retry = retry_r
                 success += retry_r.get("retry_ok", 0)
                 fail = _retry_failure_total(retry_r)
                 if retry_r.get("retry_ok", 0) > 0:
@@ -1688,6 +1715,8 @@ class DownloadEngine:
                       "write_errors": self._write_failures,
                       "coverage": coverage_after or coverage,
                       "queue_total": total}
+            # 内部已换源重试过 → 把结果带给 DownloadWorker，避免同一批再重试一遍
+            result["retry"] = internal_retry
             self._write_dl_manifest("daily", "full", end_date, result, started)
             return result
 
@@ -1757,6 +1786,14 @@ class DownloadEngine:
                 still_failed += 1
                 self._log(f"  [{code}] 重试异常: {e}")
                 details.append({"code": code, "result": "failed", "reason": str(e)})
+
+        # 重试也拿不到数据的（停牌/退市）→ 记停牌豁免，之后 3 天内不再为它们重试
+        failed_codes = [d.get("code") for d in details if d.get("result") != "retry_ok"]
+        if failed_codes:
+            try:
+                self._record_last_date_suspension(failed_codes, target_date)
+            except Exception:
+                pass
 
         unresolved = len(fail_codes) - retry_ok - suspended - still_failed
         summary = (
@@ -2386,6 +2423,7 @@ class DownloadEngine:
         """
         from domain.calendar import get_holidays
         holidays = get_holidays()   # 全集缓存，取一次即可，避免逐日调用重复加锁
+        slist = _load_suspension_list(self.data_dir)
         want_codes = None
         if codes is not None:
             want_codes = {str(c).strip() for c in codes if str(c).strip()}
@@ -2441,6 +2479,9 @@ class DownloadEngine:
                         continue
                     # 检查最后日期是否落后
                     if dates[-1] < target_date:
+                        # 长期停牌/退市（上次重试失败已记停牌豁免）→ 冷却期内不再重试
+                        if _suspend_excused(slist, code, dates[-1], target_date):
+                            continue
                         behind.append((code, mkt))
                         continue
 
@@ -2800,6 +2841,35 @@ class DownloadEngine:
             _save_suspension_list(self.data_dir, slist)
             self._log("suspension: %d stocks, %d unfillable dates recorded" % (len(codes), newly))
 
+    def _record_last_date_suspension(self, codes: list, target_date: str):
+        """重试仍无数据的股票（长期停牌/退市）：把最后一条记录到目标日之间缺失的
+        交易日写进停牌豁免（3 天后可重试），免得每次维护反复重试同一批。
+        """
+        slist = _load_suspension_list(self.data_dir)
+        now = time.time()
+        saved = 0
+        for code in codes or ():
+            try:
+                existing = _read_day_file(_day_path(self.data_dir, code))
+                if not existing:
+                    continue
+                last = sorted(existing.keys())[-1]
+                if last >= target_date:
+                    continue
+                missing = _collect_gap_weekdays([last, target_date])
+                if not missing:
+                    continue
+                scode = slist.setdefault(code, {})
+                for d in missing:
+                    scode[d] = now
+                saved += 1
+            except Exception:
+                continue
+        if saved:
+            _save_suspension_list(self.data_dir, slist)
+            self._log("停牌豁免: %d 只长期无数据股票已记录（%d 天内不再重试）"
+                      % (saved, _SUSPENSION_RETRY_S // 86400))
+
     # ── 校验 ──
 
     def validate(self, target_date: str) -> dict:
@@ -2880,7 +2950,9 @@ try:
                     # 下载后自动重试失败股票（复用 smart_download 已扫描的目标日，避免重复扫盘）
                     # 区间模式不重试：历史缺口的真相来源是本地文件，重跑一次即续跑
                     fail_codes = result.get("fail_codes", []) if self.mode == "smart" else []
-                    if fail_codes:
+                    # download_full 高失败率时已经换源重试过一轮（result["retry"] 有值），
+                    # 这里不再重复重试同一批，避免白跑一遍、日志出现两次「下载后检查」。
+                    if fail_codes and not result.get("retry"):
                         scan = result.get("scan") or {}
                         retry = self._engine.retry_failed(
                             fail_codes, scan.get("target") or self.end_date

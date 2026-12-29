@@ -193,6 +193,12 @@ class SettingsDialog(QDialog):
         ds_del.setStyleSheet(self._dialog_btn_qss())
         ds_del.clicked.connect(self._on_del_datasource)
         ds_btn_row.addWidget(ds_del)
+        ds_get = QPushButton("怎么获取 Key？")
+        ds_get.setMinimumHeight(scaled_size(theme_tokens.SPACE["xxl"]))
+        ds_get.setStyleSheet(self._dialog_btn_qss())
+        ds_get.setToolTip("打开同花顺金融数据「API Key 管理」页面")
+        ds_get.clicked.connect(self._on_open_fuyao_key_page)
+        ds_btn_row.addWidget(ds_get)
         ds_btn_row.addStretch()
         self._ds_key_group.layout().addLayout(ds_btn_row)
 
@@ -200,7 +206,13 @@ class SettingsDialog(QDialog):
             "同花顺（Fuyao）数据接口 Key：概念板块追踪用它取官方成分表、官方板块指数校核"
             "与历史回填；留空则只用本地口径（异机也能看，只是成分表不自动更新）。\n"
             "名称里带「同花顺」或「fuyao」的那一行才会被使用；Key 只保存在本机 "
-            "data/settings.ini，不提交仓库、不进发布包，日志里只显示前 6 位。")
+            "data/settings.ini，不提交仓库、不进发布包，日志里只显示前 6 位。\n"
+            "【怎么获取 Key】① 打开 https://fuyao.aicubes.cn/ 用同花顺账号登录；"
+            "② 进入「API Key 管理」https://fuyao.aicubes.cn/admin/ ，点「创建 API Key」填个别名；"
+            "③ 提交后弹窗里的完整 Key 只显示这一次，先复制（列表里也能再看）；"
+            "④ 回到本页点「+ 添加」：名称填「同花顺Fuyao」，Key 粘贴 sk-fuyao-… 后点「确定」；"
+            "⑤ 详细文档见 https://fuyao.aicubes.cn/docs/quickstart 。"
+            "配好后总览 Top5 概念盘中每 2 分钟自动刷新。")
         ds_hint.setWordWrap(True)
         ds_hint.setStyleSheet(
             f"color: {self._tokens_now()['text_muted']}; "
@@ -605,6 +617,12 @@ class SettingsDialog(QDialog):
         self._token_table.removeRow(row)
 
     # ── 【特殊备注：可回滚·概念追踪】设置页「数据源 Key」表格（仿推送渠道写法）──
+    def _on_open_fuyao_key_page(self):
+        """打开同花顺金融数据「API Key 管理」页面（获取 Key 的入口）。"""
+        from PyQt5.QtCore import QUrl
+        from PyQt5.QtGui import QDesktopServices
+        QDesktopServices.openUrl(QUrl("https://fuyao.aicubes.cn/admin/"))
+
     def _on_add_datasource(self):
         row = self._ds_key_table.rowCount()
         self._ds_key_table.insertRow(row)
@@ -1003,4 +1021,3 @@ class SettingsDialog(QDialog):
             self._net_test_btn.setEnabled(True)
         except Exception:
             pass
-

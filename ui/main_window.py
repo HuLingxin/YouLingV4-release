@@ -485,6 +485,38 @@ class _StatusWorker(SafeWorker):
         self.sig_done.emit("\n".join(lines))
 
 
+class _OverviewClosedDayWorker(SafeWorker):
+    """补「最近一个已收盘交易日」的概念定稿：官方板块指数快照，2 个请求 ~1.5 秒。
+
+    盘前/非交易日点「刷新」时用：此时 snapshot 会拿到上一交易日的收盘值，
+    直接写 intraday.json 会贴错日期，所以改为把它正确写进 days/{该交易日}.json。
+    """
+
+    sig_done = pyqtSignal(object)
+
+    def __init__(self, svc, parent=None):
+        super().__init__(parent)
+        self._svc = svc
+
+    def _run(self):
+        from engine.concept import compute as ccompute
+        from engine.concept import store as cstore
+        from engine.concept.service import latest_closed_day
+        day = latest_closed_day(datetime.now())
+        if not day:
+            self.sig_done.emit({"skipped": "no_closed_day"})
+            return
+        pct = self._svc.official_index_pct()
+        if not pct:
+            self.sig_done.emit({"error": "官方板块指数取不到（检查 Key / 网络）"})
+            return
+        rows = ccompute.build_rows([b.to_dict() for b in self._svc.registry], {}, pct)
+        cstore.save_day(day, rows, source="fuyao-index",
+                        root=getattr(self._svc, "_root", None))
+        n = sum(1 for r in rows if r.get("pct") is not None)
+        self.sig_done.emit({"day": day, "boards": n})
+
+
 class MainWindow(QMainWindow):
 
     sig_log = pyqtSignal(str)
@@ -608,6 +640,7 @@ class MainWindow(QMainWindow):
         self._init_detector()
         self._init_emotion_intraday_timer()   # 【特殊备注：可回滚·贪恐V2】盘中自动刷新
         self._init_index_quote_timer()        # 四大指数报价/家数（后台，公开数据）
+        self._init_overview_concept_timer()   # 总览 Top5 概念：盘中快照每 2 分钟刷新
 
         self._load_strategies()
         # 调度器回调统一经 Qt 信号回主线程（emit 可跨线程，槽排队到主线程）
@@ -1653,7 +1686,9 @@ class MainWindow(QMainWindow):
 
             w.sig_progress.connect(_bg_minute_progress)
             w.sig_log.connect(lambda m: self._log(m))
-            w.sig_finished.connect(lambda r: self._log(_format_minute_finished(r)))
+
+            # 用主窗口的绑定方法接收（自动排队回主线程），报告里的弹窗才是安全的
+            w.sig_finished.connect(self._on_bg_minute_finished)
             self._bg_minute_downloader = w
             if self._track_task("分钟线下载", kind="minute_download", weight=3, thread=w) is None:
                 self._bg_minute_downloader = None
@@ -1708,12 +1743,8 @@ class MainWindow(QMainWindow):
 
             w.sig_progress.connect(_maint_progress)
             w.sig_log.connect(lambda m: self._log(m))
-            w.sig_finished.connect(
-                lambda r: self._log(
-                    "[维护] 一键维护完成" +
-                    (f", 成功: {r.get('downloaded', 0)}" if r.get("downloaded", 0) >= 0 else "") +
-                    (f", 失败: {r.get('failed', 0)}" if r.get("failed", 0) else "")
-                ))
+
+            w.sig_finished.connect(self._on_maintenance_daily_finished)
             minute_auto = bool(self._settings.value(
                 "task/minute_download/enabled", False, type=bool))
             w.audit_after_minute = minute_auto  # 分钟线开启时审查/去重放到分钟线之后
@@ -1727,6 +1758,7 @@ class MainWindow(QMainWindow):
                 self._bg_downloader = None
                 self._log("[维护] 已有重任务在运行，一键维护顺延")
                 return False
+            self._begin_maint_report(data_dir)
             w.start()
             order = ("日线 → 复权 → 指数 → 分钟线 → 审查/去重"
                      if minute_auto else
@@ -1737,6 +1769,76 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._log(f"[维护] 一键维护启动异常: {e}")
             return False
+
+    # ── 一键维护完成后的简短报告（新增了什么 / 删除了什么 / 多大）──────────
+    def _on_maintenance_daily_finished(self, r):
+        """start_data_maintenance 的日线完成回调（主线程）：日志 + 报告记账。"""
+        self._log(
+            "[维护] 一键维护完成" +
+            (f", 成功: {r.get('downloaded', 0)}" if r.get("downloaded", 0) >= 0 else "") +
+            (f", 失败: {r.get('failed', 0)}" if r.get("failed", 0) else "")
+        )
+        self._note_maint_daily(r)
+
+    def _on_bg_minute_finished(self, r):
+        """后台分钟线下载完成（主线程）：格式化日志 + 维护报告记账。"""
+        try:
+            from ui.data_dialog import _format_minute_finished
+            self._log(_format_minute_finished(r))
+        except Exception:
+            pass
+        self._note_maint_minute(r)
+
+    def _begin_maint_report(self, data_dir=""):
+        """维护开始时记下时间与数据目录体积，完成时用来对比「增加了多大」。"""
+        try:
+            from ui.maintenance_report import dir_size_bytes
+            dd = data_dir or self._tdx_path
+            self._maint_report_ctx = {
+                "t0": time.monotonic(),
+                "data_dir": dd,
+                "size0": dir_size_bytes(dd),
+                "daily": None,
+                "minute": None,
+                "minute_expected": bool(self._settings.value(
+                    "task/minute_download/enabled", False, type=bool)),
+            }
+        except Exception:
+            self._maint_report_ctx = None
+
+    def _note_maint_daily(self, result):
+        ctx = getattr(self, "_maint_report_ctx", None)
+        if ctx is None:
+            return
+        ctx["daily"] = result or {}
+        if not ctx.get("minute_expected"):
+            self._finish_maint_report()
+
+    def _note_maint_minute(self, result):
+        ctx = getattr(self, "_maint_report_ctx", None)
+        if ctx is None:
+            return
+        ctx["minute"] = result or {}
+        self._finish_maint_report()
+
+    def _finish_maint_report(self):
+        ctx = getattr(self, "_maint_report_ctx", None)
+        if not ctx:
+            return
+        self._maint_report_ctx = None
+        try:
+            from ui.maintenance_report import build_maintenance_report, dir_size_bytes
+            ctx["elapsed"] = time.monotonic() - float(ctx.get("t0") or time.monotonic())
+            ctx["size1"] = dir_size_bytes(ctx.get("data_dir") or self._tdx_path)
+            text = build_maintenance_report(ctx)
+            self._last_maint_report = text
+            self._log("[维护报告]")
+            for ln in text.splitlines()[1:]:
+                self._log("  " + ln)
+            from PyQt5.QtWidgets import QMessageBox
+            QMessageBox.information(self, "数据维护完成", text)
+        except Exception as e:
+            self._log(f"[维护报告] 生成失败: {e}")
 
     def _heavy_task_running(self) -> bool:
         """是否有重任务（下载/分钟线/扫描/预筛选/分析/修复）在跑。
@@ -2777,6 +2879,8 @@ class MainWindow(QMainWindow):
             log_cb=self._log,
             settings=self._settings)
         self._content_stack.addWidget(self._overview_card)
+        self._overview_card.conceptRefreshRequested.connect(
+            self._on_overview_concept_refresh_clicked)     # Top5 概念右边的「↻ 刷新」
         # 盘中快照/换肤经总览转发给内置图表引擎；总览常驻可见
         self._emotion_panel = self._overview_card
         self._current_nav_key = "overview"
@@ -5711,6 +5815,191 @@ class MainWindow(QMainWindow):
         """盘中刷新定时器（常开）；实现见 ui/intraday_timer.py。"""
         return self._emotion_refresher.timer
 
+    # ── 总览 Top5 概念：盘中快照自动刷新（每 2 分钟）────────────────────────
+    _OVERVIEW_CONCEPT_MS = 120 * 1000
+
+    def _init_overview_concept_timer(self):
+        """总览 Top5 概念盘中自动刷新。
+
+        Top5 读的是 data/concept/intraday.json（盘中快照）；没有它就退回 days/ 里
+        最近一份定稿（上周五）。原来只有「概念」页的自动刷新会写这个文件，总览
+        改版后概念页不再被打开 → 盘中永远不更新。这里改成常开定时器：
+        盘中（含 15:00~15:05）每 2 分钟算一次 snapshot；15:05 后当天定稿一次。
+        """
+        self._ov_concept_worker = None
+        self._ov_concept_finalized_day = ""
+        timer = QTimer(self)
+        timer.setInterval(self._OVERVIEW_CONCEPT_MS)
+        timer.timeout.connect(self._overview_concept_tick)
+        timer.start()
+        self._overview_concept_timer = timer
+        QTimer.singleShot(8000, self._overview_concept_tick)   # 启动后先跑一轮
+
+    def _overview_concept_service(self):
+        """复用总览图表引擎里的概念服务（设置里 Key 变了会自动重建客户端）。"""
+        eng = getattr(self._overview_card, "_engine", None)
+        page = getattr(eng, "_concept", None)
+        if page is None:
+            return None
+        try:
+            return page._ensure_service()
+        except Exception as e:
+            self._log(f"[概念] 服务不可用: {e}")
+            return None
+
+    def _start_overview_concept_worker(self) -> bool:
+        """建并启动一次概念快照后台线程；返回是否真的启动了。"""
+        worker = getattr(self, "_ov_concept_worker", None)
+        if worker is not None and worker.isRunning():
+            return False
+        svc = self._overview_concept_service()
+        if svc is None:
+            return False
+        try:
+            from ui.concept_panel import _ConceptWorker
+            worker = _ConceptWorker(svc, "snapshot", parent=self)
+        except Exception as e:
+            self._log(f"[概念] 后台取数线程创建失败: {e}")
+            return False
+        worker.sig_done.connect(self._on_overview_concept_done)
+        worker.sig_error.connect(self._on_overview_concept_error)
+        self._ov_concept_worker = worker
+        worker.start()
+        return True
+
+    def _overview_closed_day_missing(self, now=None) -> str:
+        """最近一个已收盘交易日的概念定稿还没落盘？返回那天(YYYYMMDD)，否则 ''。"""
+        try:
+            from engine.concept import store as cstore
+            from engine.concept.service import latest_closed_day
+            day = latest_closed_day(now or datetime.now())
+            if not day:
+                return ""
+            return "" if day in set(cstore.day_dates()) else day
+        except Exception:
+            return ""
+
+    def _start_overview_closed_day_worker(self) -> bool:
+        """补「最近已收盘交易日」的概念定稿（官方指数快照，2 个请求约 1.5 秒）。"""
+        worker = getattr(self, "_ov_concept_worker", None)
+        if worker is not None and worker.isRunning():
+            return False
+        svc = self._overview_concept_service()
+        if svc is None:
+            return False
+        worker = _OverviewClosedDayWorker(svc, parent=self)
+        worker.sig_done.connect(self._on_overview_closed_day_done)
+        worker.sig_error.connect(self._on_overview_concept_error)
+        self._ov_concept_worker = worker
+        worker.start()
+        return True
+
+    def _on_overview_closed_day_done(self, res):
+        self._ov_concept_worker = None
+        card = getattr(self, "_overview_card", None)
+        if card is not None:
+            card.set_concept_refreshing(False)
+        res = res if isinstance(res, dict) else {}
+        if res.get("error"):
+            self._log(f"[概念] 刷新失败: {res.get('error')}")
+            return
+        if res.get("skipped"):
+            self._log(f"[概念] {res.get('skipped')}")
+            return
+        day = str(res.get("day") or "")
+        n = int(res.get("boards") or 0)
+        if day:
+            self._log(f"[概念] 已补 {day} 收盘定稿（{n} 个板块），Top5 已更新")
+        try:
+            self._refresh_overview_card()
+        except Exception:
+            pass
+
+    def _overview_concept_tick(self):
+        worker = getattr(self, "_ov_concept_worker", None)
+        if worker is not None and worker.isRunning():
+            return
+        now = datetime.now()
+        if overview_concept_due(now, self._ov_concept_finalized_day):
+            self._start_overview_concept_worker()
+            return
+        # 盘前/午休/非交易日：最近已收盘交易日的定稿缺了 → 官方快照补上
+        if self._overview_closed_day_missing(now):
+            self._start_overview_closed_day_worker()
+
+    def _on_overview_concept_refresh_clicked(self):
+        """Top5 概念右边的「刷新」：立刻抓一次（不看定时器的时段门禁）。
+
+        - 盘中（含 15:00~15:05）：走 _ConceptWorker('snapshot') → 当日快照/定稿；
+        - 盘前 / 非交易日：最近已收盘交易日的定稿缺了 → 用官方指数快照补上（约 1.5 秒）；
+          没有缺口就重读本地数据（日志说明「已是最新」）。
+        """
+        card = getattr(self, "_overview_card", None)
+        worker = getattr(self, "_ov_concept_worker", None)
+        if worker is not None and worker.isRunning():
+            self._log("[概念] 正在刷新 Top5 概念，请稍候…")
+            return
+        if self._overview_concept_service() is None:
+            self._log("[概念] 暂不可用：未配置同花顺 Key（设置 → 数据源 Key）")
+            return
+        now = datetime.now()
+        if card is not None:
+            card.set_concept_refreshing(True)
+        if overview_concept_due(now, self._ov_concept_finalized_day):
+            self._log("[概念] 手动刷新 Top5 概念…")
+            ok = self._start_overview_concept_worker()
+        else:
+            missing = self._overview_closed_day_missing(now)
+            if missing:
+                self._log(f"[概念] 手动刷新 Top5 概念：补 {missing} 收盘定稿…")
+                ok = self._start_overview_closed_day_worker()
+            else:
+                ok = False
+                self._log("[概念] Top5 已是最新（最近已收盘交易日的数据已在本地）")
+                try:
+                    self._refresh_overview_card()
+                except Exception:
+                    pass
+        if not ok and card is not None:
+            card.set_concept_refreshing(False)
+
+    def _on_overview_concept_error(self, msg):
+        self._ov_concept_worker = None
+        card = getattr(self, "_overview_card", None)
+        if card is not None:
+            card.set_concept_refreshing(False)
+        self._log(f"[概念] 总览刷新失败: {msg}")
+
+    def _on_overview_concept_done(self, res):
+        self._ov_concept_worker = None
+        card = getattr(self, "_overview_card", None)
+        if card is not None:
+            card.set_concept_refreshing(False)
+        res = res if isinstance(res, dict) else {}
+        if res.get("error"):
+            self._log(f"[概念] 总览刷新失败: {res.get('error')}")
+            return
+        if res.get("skipped"):
+            hint = res.get("hint") or res.get("skipped")
+            self._log(f"[概念] {hint}")
+            try:
+                self._refresh_overview_card()
+            except Exception:
+                pass
+            return
+        if res.get("finalized"):
+            self._ov_concept_finalized_day = datetime.now().strftime("%Y%m%d")
+            self._log("[概念] 概念板块已定稿，总览 Top5 已更新")
+        else:
+            ts = res.get("ts") or ""
+            n = len(res.get("rows") or [])
+            if ts:
+                self._log(f"[概念] 盘中快照已更新 {ts}（{n} 个板块）")
+        try:
+            self._refresh_overview_card()
+        except Exception:
+            pass
+
     # ── 四大指数报价/家数（公开数据，后台拉取）──────────────────────────────
     _INDEX_QUOTE_MS = 10 * 60 * 1000        # 盘中每 10 分钟一次
 
@@ -6466,33 +6755,17 @@ class MainWindow(QMainWindow):
             from engine.concept import store as cstore
         except Exception:
             return {}
-        snap = None
         try:
-            snap = cstore.load_intraday()
+            intraday = cstore.load_intraday()
         except Exception:
-            snap = None
-        if not snap:
-            try:
-                snap = cstore.latest_day()
-            except Exception:
-                snap = None
+            intraday = None
+        try:
+            day = cstore.latest_day()
+        except Exception:
+            day = None
+        snap = pick_concept_payload(intraday, day)
         boards = (snap or {}).get("boards") or []
-        picked = []
-        for b in boards:
-            pct = b.get("pct")
-            if pct is None or pct != pct:
-                continue
-            if (b.get("listing_day") or 0) > 0:      # 新上市板块，样本不足
-                continue
-            if (b.get("coverage") or 0) < 0.5:       # 覆盖不足一半的板块不可比
-                continue
-            picked.append((str(b.get("name") or ""), float(pct)))
-        if not picked:
-            return {}
-        picked.sort(key=lambda x: x[1], reverse=True)
-        top = picked[:5]
-        bottom = sorted(picked[-5:], key=lambda x: x[1])
-        return {"up": top, "down": bottom}
+        return concept_top5(boards)
 
     def _log(self, msg):
         ts = datetime.now().strftime("%H:%M:%S")
@@ -6661,6 +6934,74 @@ class MainWindow(QMainWindow):
                 "大量小文件写入容易冲突或反复上传。")
         except Exception as e:
             self._log(f"[首次启动] 提示弹窗失败: {e}")
+
+
+def pick_concept_payload(intraday, day):
+    """Top5 概念用哪份数据：盘中快照 intraday.json 或 最新定稿 days/。
+
+    规则：定稿日期 >= 快照日期时用定稿（更权威）；否则用快照（通常日期更新=今天盘中）。
+    这样可避免盘中快照过夜后残留、把昨天的半日值盖在今天的定稿上。
+    """
+    if intraday and day:
+        try:
+            if str(day.get("date") or "") >= str(intraday.get("date") or ""):
+                return day
+        except Exception:
+            pass
+        return intraday
+    return day or intraday
+
+
+_OVERVIEW_CONCEPT_FAMILIES = ("industry", "sub_industry", "concept")
+_OVERVIEW_CONCEPT_BAD_WORDS = ("ST", "摘帽", "退市")   # ST板块/摘帽 这类壳资源概念不算热点
+
+
+def concept_top5(boards, n: int = 5) -> dict:
+    """从概念板块明细里挑出涨幅/跌幅前 n（Top5 概念）。
+
+    保留一级行业、细分行业与概念板块（餐饮、稀土永磁、智能电网…）；
+    过滤特色/地域（昨日非ST三板表现、沪深300样本股、安徽…）以及
+    ST板块 / 摘帽 / 退市 这类壳资源概念。
+    """
+    picked = []
+    for b in boards or ():
+        if str(b.get("family") or "") not in _OVERVIEW_CONCEPT_FAMILIES:
+            continue
+        name = str(b.get("name") or "")
+        if any(w in name.upper() for w in _OVERVIEW_CONCEPT_BAD_WORDS):
+            continue
+        pct = b.get("pct")
+        if pct is None or pct != pct:
+            continue
+        if (b.get("listing_day") or 0) > 0:      # 新上市板块，样本不足
+            continue
+        # 覆盖率过滤只针对「等权自算」口径；官方指数口径（official_pct 有值）
+        # 没有 coverage（=0 不代表样本少，只是没算等权），不能一并滤掉。
+        if b.get("official_pct") is None and (b.get("coverage") or 0) < 0.5:
+            continue
+        picked.append((name, float(pct)))
+    if not picked:
+        return {}
+    picked.sort(key=lambda x: x[1], reverse=True)
+    return {"up": picked[:n], "down": sorted(picked[-n:], key=lambda x: x[1])}
+
+
+def overview_concept_due(now, finalized_day: str = "") -> str:
+    """总览 Top5 概念这一刻该做什么：'snapshot'（盘中刷新）/ 'finalize'（盘后定稿）/ ''。
+
+    盘中（09:30~15:05）每 2 分钟生成一次 intraday.json；15:05 之后当天只定稿一次
+    （把 days/ 也补上，Top5 的「定稿日」同样往前走）。午休/开盘前/非交易日不跑。
+    """
+    try:
+        from engine import market_session as ms
+        phase = ms.intraday_phase(now)
+    except Exception:
+        return ""
+    if phase in (ms.AM, ms.PM, ms.CLOSE_WAIT):
+        return "snapshot"
+    if phase == ms.POST_CLOSE and finalized_day != now.strftime("%Y%m%d"):
+        return "finalize"
+    return ""
 
 
 def analysis_month_noop_reason(stats) -> str:
