@@ -346,7 +346,7 @@ class _AnalysisMonthThread(SafeWorker):
 
     def __init__(self, scheduler, strategy, year, month, cancel_event,
                  strategy_hash="", force_overwrite=False,
-                 overwrite_dates=None, parent=None):
+                 overwrite_dates=None, archive_root="", parent=None):
         super().__init__(parent)
         self.scheduler = scheduler
         self.strategy = strategy
@@ -356,9 +356,13 @@ class _AnalysisMonthThread(SafeWorker):
         self.strategy_hash = strategy_hash
         self.force_overwrite = force_overwrite
         self.overwrite_dates = set(overwrite_dates or ())
+        self.archive_root = str(archive_root or "")
 
     def _run(self):
         try:
+            _kw = {}
+            if self.archive_root:
+                _kw["archive_root"] = self.archive_root
             stats = self.scheduler.run_screen_for_month(
                 self.strategy, self.year, self.month,
                 log_callback=lambda m: self.sig_log.emit(m),
@@ -366,13 +370,44 @@ class _AnalysisMonthThread(SafeWorker):
                 cancel_event=self.cancel_event,
                 strategy_hash=self.strategy_hash,
                 force_overwrite=self.force_overwrite,
-                overwrite_dates=self.overwrite_dates)
+                overwrite_dates=self.overwrite_dates, **_kw)
         except Exception as e:
             self.sig_log.emit(f"[\u5206\u6790] \u672c\u6708\u626b\u63cf\u5f02\u5e38: {e}")
             stats = {
                 "scanned": 0, "total": 0, "skipped": 0,
                 "nontrade": 0, "future": 0, "error": str(e),
             }
+        self.sig_done.emit(stats)
+
+
+class _AnalysisYearThread(SafeWorker):
+    """年度补缺：逐月调用 run_screen_for_month(补缺)。"""
+
+    sig_done = pyqtSignal(dict)
+    sig_log = pyqtSignal(str)
+    sig_progress = pyqtSignal(int, int, str)
+
+    def __init__(self, scheduler, strategy, year, cancel_event,
+                 strategy_hash="", parent=None):
+        super().__init__(parent)
+        self.scheduler = scheduler
+        self.strategy = strategy
+        self.year = year
+        self.cancel_event = cancel_event
+        self.strategy_hash = strategy_hash
+
+    def _run(self):
+        try:
+            stats = self.scheduler.run_screen_for_year(
+                self.strategy, self.year,
+                log_callback=lambda m: self.sig_log.emit(m),
+                progress_callback=lambda i, t, d: self.sig_progress.emit(i, t, d),
+                cancel_event=self.cancel_event,
+                strategy_hash=self.strategy_hash)
+        except Exception as e:
+            self.sig_log.emit(f"[分析] 年度扫描异常: {e}")
+            stats = {"scanned": 0, "total": 0, "skipped": 0, "nontrade": 0,
+                     "future": 0, "error": str(e)}
         self.sig_done.emit(stats)
 
 
@@ -517,6 +552,90 @@ class _OverviewClosedDayWorker(SafeWorker):
         self.sig_done.emit({"day": day, "boards": n})
 
 
+class _OverviewConceptMembersWorker(SafeWorker):
+    """点 Top5 概念 → 后台取该板块的成分股名单 + 每只成分股的当日涨跌幅。"""
+
+    sig_done = pyqtSignal(object)
+
+    def __init__(self, svc, name, name_map=None, parent=None):
+        super().__init__(parent)
+        self._svc = svc
+        self._name = str(name or "")
+        self._name_map = dict(name_map or {})
+
+    def _run(self):
+        try:
+            from engine.concept import compute as cp
+            reg = self._svc.registry
+            board = (reg.by_name() or {}).get(self._name)
+            if board is None:
+                self.sig_done.emit({"name": self._name, "error": "板块目录里没有这个板块"})
+                return
+            # 成分股优先现取同花顺官方最新名单（一次请求 ~0.2 秒）；无 Key/失败用目录里的
+            members, src = [], ""
+            client = getattr(self._svc, "client", None)
+            if client is not None:
+                try:
+                    members = list(client.constituents(board.thscode) or [])
+                    if members:
+                        src = "fuyao"
+                except Exception:
+                    members = []
+            if not members:
+                members = list(board.members or [])
+                src = "catalog" if members else ""
+            if not members:
+                self.sig_done.emit({"name": self._name, "error": "该板块没有成分股数据"})
+                return
+            pct, psrc, _skip = self._svc.pct_for_codes(members)
+            rows = []
+            for m in members:
+                code = cp.norm_code(m)
+                if not code:
+                    continue
+                rows.append({"code": code,
+                             "name": str(self._name_map.get(code) or ""),
+                             "pct": pct.get(code)})
+            # 有涨跌幅的排前（降序）；取不到涨跌幅的不丢，排最后
+            rows.sort(key=lambda r: (r.get("pct") is None, -(r.get("pct") or 0.0)))
+            self.sig_done.emit({"name": self._name, "rows": rows,
+                                "total": len(rows), "source": psrc,
+                                "member_source": src})
+        except Exception as e:
+            self.sig_done.emit({"name": self._name, "error": str(e)})
+
+
+class _AnalysisYearCombo(QComboBox):
+    """分析页年份下拉：近年在上（数据起点 2015），仍提供 value()/setValue() 兼容旧调用。"""
+
+    _MIN_YEAR = 2015
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        cur = datetime.now().year
+        for y in range(cur, self._MIN_YEAR - 1, -1):
+            self.addItem(f"{y}年", y)
+        self.setCurrentIndex(0)
+
+    def value(self) -> int:
+        v = self.currentData()
+        try:
+            return int(v)
+        except (TypeError, ValueError):
+            try:
+                return int(str(self.currentText()).replace("年", ""))
+            except Exception:
+                return datetime.now().year
+
+    def setValue(self, year):
+        y = int(year)
+        idx = self.findData(y)
+        if idx < 0:
+            self.addItem(f"{y}年", y)
+            idx = self.findData(y)
+        self.setCurrentIndex(idx)
+
+
 class MainWindow(QMainWindow):
 
     sig_log = pyqtSignal(str)
@@ -657,6 +776,8 @@ class MainWindow(QMainWindow):
         self._apply_screen_guard()
         self._init_stall_watchdog()
         self._startup_maintenance_pending = True
+        self._cleanup_stale_analysis_stage_dirs()
+        self._init_housekeeping_timer()
 
         self._log(APP_NAME + " " + APP_VERSION + " 就绪  |  "
                   "数据: " + type(self.provider).__name__ + "  |  "
@@ -2881,6 +3002,12 @@ class MainWindow(QMainWindow):
         self._content_stack.addWidget(self._overview_card)
         self._overview_card.conceptRefreshRequested.connect(
             self._on_overview_concept_refresh_clicked)     # Top5 概念右边的「↻ 刷新」
+        self._overview_card.conceptClicked.connect(
+            self._on_overview_concept_clicked)              # Top5 概念行 → 展开成分股
+        self._overview_card.conceptStockClicked.connect(
+            self._on_concept_stock_clicked)                  # 成分股 → 右侧看 K 线
+        self._overview_card.conceptStockMenuRequested.connect(
+            self._on_concept_stock_menu)                     # 成分股右键 → 加入自选
         # 盘中快照/换肤经总览转发给内置图表引擎；总览常驻可见
         self._emotion_panel = self._overview_card
         self._current_nav_key = "overview"
@@ -3151,7 +3278,7 @@ class MainWindow(QMainWindow):
 
     def _tray_one_click_update(self):
         """托盘入口：打开设置并切到「更新」页。"""
-        self._on_open_settings(initial_tab="更新")
+        self._on_open_settings(initial_tab="启动与更新")
 
     def _log_update(self, text):
         self._log(text)
@@ -4259,71 +4386,133 @@ class MainWindow(QMainWindow):
         lay = QVBoxLayout(w)
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(2)
-        # 行1：策略 / 上下一日 / 状态 / 日历开关 / 扫描该日
-        row1 = QHBoxLayout()
+        # ── 两行网格：上行按日 / 下行按月；最右「年度扫描」跨两行 ─────────
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(4)
+
         self._analysis_strat_combo = QComboBox()
         self._analysis_strat_combo.setMinimumWidth(150)
         self._analysis_strat_combo.setFixedHeight(28)
         self._analysis_strat_combo.currentTextChanged.connect(self._on_analysis_strategy_changed)
-        row1.addWidget(self._analysis_strat_combo)
-        self._analysis_prev_btn = QPushButton("◀ 上一日")
+        grid.addWidget(self._analysis_strat_combo, 0, 0)
+
+        self._analysis_prev_btn = QPushButton("上一日")
         self._analysis_prev_btn.setFixedHeight(28)
+        self._analysis_prev_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._analysis_prev_btn.clicked.connect(self._on_prev_analysis_date)
-        row1.addWidget(self._analysis_prev_btn)
-        self._analysis_next_btn = QPushButton("下一日 ▶")
+        grid.addWidget(self._analysis_prev_btn, 0, 1)
+
+        self._analysis_date_btn = QPushButton("--.--.--")
+        self._analysis_date_btn.setFixedHeight(28)
+        self._analysis_date_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._analysis_date_btn.setToolTip("点击打开日历选择日期")
+        self._analysis_date_btn.clicked.connect(self._on_analysis_toggle_calendar)
+        grid.addWidget(self._analysis_date_btn, 0, 2)
+
+        self._analysis_next_btn = QPushButton("下一日")
         self._analysis_next_btn.setFixedHeight(28)
+        self._analysis_next_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._analysis_next_btn.clicked.connect(self._on_next_analysis_date)
-        row1.addWidget(self._analysis_next_btn)
-        self._analysis_cal_btn = QPushButton("📅 日历")
-        self._analysis_cal_btn.setFixedHeight(28)
-        self._analysis_cal_btn.clicked.connect(self._on_analysis_toggle_calendar)
-        row1.addWidget(self._analysis_cal_btn)
+        grid.addWidget(self._analysis_next_btn, 0, 3)
+
         self._analysis_scan_btn = QPushButton("扫描该日")
         self._analysis_scan_btn.setFixedHeight(28)
+        self._analysis_scan_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._analysis_scan_btn.clicked.connect(self._on_analysis_scan_day)
-        row1.addWidget(self._analysis_scan_btn)
-        lay.addLayout(row1)
-        # 行2：年份 / 月份 + 扫描本月 + 进度 + 取消
-        row2 = QHBoxLayout()
-        row2.addWidget(QLabel("年份"))
-        self._analysis_year_spin = QSpinBox()
-        self._analysis_year_spin.setRange(2000, 2100)
-        self._analysis_year_spin.setValue(datetime.now().year)
+        grid.addWidget(self._analysis_scan_btn, 0, 4)
+
+        # 下行：[2026年][6月] / 上一月 / 本月汇总 / 下一月 / 重扫本月
+        self._analysis_month_picker = QWidget()
+        pick = QHBoxLayout(self._analysis_month_picker)
+        pick.setContentsMargins(0, 0, 0, 0)
+        pick.setSpacing(0)
+        self._analysis_year_spin = _AnalysisYearCombo()
         self._analysis_year_spin.setFixedHeight(28)
-        row2.addWidget(self._analysis_year_spin)
-        row2.addWidget(QLabel("月份"))
+        pick.addWidget(self._analysis_year_spin, 1)
         self._analysis_month_combo = QComboBox()
         self._analysis_month_combo.addItems([f"{m}月" for m in range(1, 13)])
         self._analysis_month_combo.setCurrentIndex(datetime.now().month - 1)
         self._analysis_month_combo.setFixedHeight(28)
-        row2.addWidget(self._analysis_month_combo)
-        self._analysis_month_btn = QPushButton("扫描本月交易日")
-        self._analysis_month_btn.setFixedHeight(28)
-        self._analysis_month_btn.clicked.connect(self._on_analysis_scan_month)
-        self._analysis_month_btn.setToolTip(
-            "按当前策略逐个交易日扫描并归档。默认「补缺」：已归档的日期会跳过；\n"
-            "想按当前策略重算整月，勾上右边的「全量重扫」。")
-        row2.addWidget(self._analysis_month_btn)
-        self._analysis_month_force_chk = QCheckBox("全量重扫")
-        self._analysis_month_force_chk.setFixedHeight(28)
-        self._analysis_month_force_chk.setToolTip(
-            "勾选后忽略已有归档，把本月每个交易日都按当前策略重新扫描并覆盖归档。\n"
-            "（不勾时只补没扫过的日期——这也是「点了一下很快就完成」的常见原因）")
-        row2.addWidget(self._analysis_month_force_chk)
+        pick.addWidget(self._analysis_month_combo, 1)
+        grid.addWidget(self._analysis_month_picker, 1, 0)
+
+        self._analysis_prev_month_btn = QPushButton("上一月")
+        self._analysis_prev_month_btn.setFixedHeight(28)
+        self._analysis_prev_month_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._analysis_prev_month_btn.clicked.connect(self._on_analysis_prev_month)
+        grid.addWidget(self._analysis_prev_month_btn, 1, 1)
+
         self._analysis_month_sum_btn = QPushButton("本月汇总")
         self._analysis_month_sum_btn.setFixedHeight(28)
+        self._analysis_month_sum_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         self._analysis_month_sum_btn.clicked.connect(self._on_analysis_month_summary)
         self._analysis_month_sum_btn.setToolTip(
-            "读取本月已归档的分析结果汇总成表，不会重新计算。")
-        row2.addWidget(self._analysis_month_sum_btn)
+            "按月汇总当月归档；缺的交易日会自动补扫（补缺）后再汇总。")
+        grid.addWidget(self._analysis_month_sum_btn, 1, 2)
+
+        self._analysis_next_month_btn = QPushButton("下一月")
+        self._analysis_next_month_btn.setFixedHeight(28)
+        self._analysis_next_month_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._analysis_next_month_btn.clicked.connect(self._on_analysis_next_month)
+        grid.addWidget(self._analysis_next_month_btn, 1, 3)
+
+        self._analysis_month_force_btn = QPushButton("重扫本月")
+        self._analysis_month_force_btn.setFixedHeight(28)
+        self._analysis_month_force_btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+        self._analysis_month_force_btn.setToolTip(
+            "按当前策略重扫本月全部交易日：先扫到临时区、校验通过后才替换旧归档。")
+        self._analysis_month_force_btn.clicked.connect(self._on_analysis_rescan_month)
+        grid.addWidget(self._analysis_month_force_btn, 1, 4)
+
+        # 最右：年度扫描（同一个按钮，跨两行；点击弹年份列表 → 年度补缺）
+        self._analysis_year_scan_btn = QPushButton("年度扫描")
+        self._analysis_year_scan_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Expanding)
+        self._analysis_year_scan_btn.setToolTip(
+            "选择年份后，按当前策略把该年缺的交易日补扫一遍（已有归档跳过）。")
+        self._analysis_year_menu = QMenu(self._analysis_year_scan_btn)
+        self._analysis_year_menu.aboutToShow.connect(self._fill_analysis_year_menu)
+        self._analysis_year_menu.triggered.connect(self._on_analysis_year_menu_triggered)
+        self._analysis_year_scan_btn.setMenu(self._analysis_year_menu)
+        grid.addWidget(self._analysis_year_scan_btn, 0, 5, 2, 1)
+
+        # 2~5 列（上一/日期/下一/扫描）上下共用同一列宽 → 按钮上下等宽对齐；
+        # 这些列吃掉全部剩余宽度，两行占满中间栏（最右贴齐表格右缘）
+        for _c in (1, 2, 3, 4):
+            grid.setColumnStretch(_c, 1)
+        self._analysis_grid = grid
+        lay.addLayout(grid)
+
+        # 状态行：只有一行 —— 日状态 / 月状态 / 年状态，不同时显示
+        self._analysis_status_label = QLabel("")
+        self._analysis_status_label.setStyleSheet(
+            f"color:{self._theme_tokens_now()['text_muted']};")
+        lay.addWidget(self._analysis_status_label)
+
+        # 进度行：进度条 + 文字 + 取消（平时隐藏）
+        prog_row = QHBoxLayout()
+        prog_row.setSpacing(6)
+        self._analysis_month_bar = QProgressBar()
+        self._analysis_month_bar.setVisible(False)
+        self._analysis_month_bar.setFixedHeight(12)
+        self._analysis_month_bar.setTextVisible(False)
+        self._analysis_month_bar.setMaximumWidth(140)
+        prog_row.addWidget(self._analysis_month_bar)
+        self._analysis_month_progress = QLabel("")
+        prog_row.addWidget(self._analysis_month_progress, 1)
         self._analysis_month_cancel_btn = QPushButton("取消")
         self._analysis_month_cancel_btn.setVisible(False)
         self._analysis_month_cancel_btn.setFixedHeight(28)
         self._analysis_month_cancel_btn.clicked.connect(self._on_analysis_cancel_month)
-        row2.addWidget(self._analysis_month_cancel_btn)
-        self._analysis_month_progress = QLabel("")
-        row2.addWidget(self._analysis_month_progress, 1)
-        lay.addLayout(row2)
+        prog_row.addWidget(self._analysis_month_cancel_btn)
+        lay.addLayout(prog_row)
+
+        self._analysis_year_spin.currentTextChanged.connect(self._on_analysis_month_changed)
+        self._analysis_month_combo.currentIndexChanged.connect(self._on_analysis_month_changed)
+        # 上面「年+月」两个下拉的总宽 = 策略框宽度
+        self._sync_analysis_month_picker_width()
+
         # 内容区：小日历弹窗（点📅弹出，选完自关）+ 分析表格（常驻占满）
         self._analysis_cal = QCalendarWidget()
         self._analysis_cal.setGridVisible(True)
@@ -4372,7 +4561,7 @@ class MainWindow(QMainWindow):
         if ev.type() == QEvent.MouseButtonPress and popup.isVisible():
             # 点击位置在弹窗外 → 收起；点📅按钮本身不在此列(由切换逻辑处理)
             if not popup.geometry().contains(ev.globalPos()):
-                btn = getattr(self, "_analysis_cal_btn", None)
+                btn = getattr(self, "_analysis_date_btn", None)
                 on_btn = (btn is not None and btn.isVisible()
                           and btn.rect().contains(btn.mapFromGlobal(ev.globalPos())))
                 if not on_btn:
@@ -4427,7 +4616,7 @@ class MainWindow(QMainWindow):
             qd = QDate(int(cur[:4]), int(cur[4:6]), int(cur[6:8]))
             if cal.selectedDate() != qd:
                 cal.setSelectedDate(qd)
-        btn = getattr(self, "_analysis_cal_btn", None)
+        btn = getattr(self, "_analysis_date_btn", None)
         pos = btn.mapToGlobal(QPoint(0, btn.height() + 4)) if btn is not None else QPoint()
         popup.move(pos)
         self._install_cal_popup_filter()
@@ -4457,6 +4646,7 @@ class MainWindow(QMainWindow):
         else:
             today = QDate.currentDate()
             self._analysis_current_date = today.toString("yyyyMMdd")
+            self._set_analysis_date_text(self._analysis_current_date)
             self._analysis_month_view = False
             self._analysis_table.setRowCount(0)
             self._analysis_table.setHorizontalHeaderLabels(["代码", "名称", "板块", "策略", "日期", "三日收益", "评分"])
@@ -4469,6 +4659,10 @@ class MainWindow(QMainWindow):
                 btn.setEnabled(True)
             self._set_analysis_status("该策略无归档记录")
         self._update_status()
+        try:
+            self._refresh_analysis_month_stats()
+        except Exception:
+            pass
 
     def _refresh_analysis_calendar_marks(self):
         """把有归档的日期在日历上加粗标色（先清旧标记）。"""
@@ -4534,25 +4728,45 @@ class MainWindow(QMainWindow):
             sig_done = pyqtSignal(str, int)
             sig_log = pyqtSignal(str)
 
-            def __init__(self, scheduler, strategy, date_str, strategy_hash):
+            def __init__(self, scheduler, strategy, date_str, strategy_hash,
+                         archive_root=""):
                 super().__init__()
                 self.scheduler = scheduler
                 self.strategy = strategy
                 self.date_str = date_str
                 self.strategy_hash = strategy_hash
+                self.archive_root = archive_root
 
             def _run(self):
                 try:
+                    _kw = {}
+                    if self.archive_root:
+                        _kw["archive_root"] = self.archive_root
                     n = self.scheduler.run_screen_for_date(
                         self.strategy, self.date_str,
                         log_callback=lambda m: self.sig_log.emit(m),
-                        strategy_hash=self.strategy_hash)
+                        strategy_hash=self.strategy_hash, **_kw)
                 except Exception as e:
                     self.sig_log.emit(f"[分析] 异常: {e}")
                     n = 0
                 self.sig_done.emit(self.date_str, n)
 
-        self._analysis_scan_thread = _AnalysisScanThread(self.scheduler, strategy, date_str, strategy_hash)
+        import tempfile as _tempfile
+        try:
+            os.makedirs(self._analysis_base_dir, exist_ok=True)
+            stage_root = _tempfile.mkdtemp(
+                prefix=".analysis_day_", dir=self._analysis_base_dir)
+        except Exception as e:
+            self._log(f"[分析] 单日临时目录创建失败，已取消：{e}")
+            if btn is not None:
+                btn.setEnabled(True)
+                btn.setText("扫描该日")
+            return
+        self._analysis_day_stage = {
+            "root": stage_root, "date": date_str, "sname": sname, "hash": strategy_hash}
+        self._analysis_scan_thread = _AnalysisScanThread(
+            self.scheduler, strategy, date_str, strategy_hash,
+            archive_root=stage_root)
         if self._track_task("分析扫描", kind="analysis", weight=2, thread=self._analysis_scan_thread) is None:
             if btn is not None:
                 btn.setEnabled(True)
@@ -4561,6 +4775,7 @@ class MainWindow(QMainWindow):
                     self._refresh_analysis_dates(keep_current=True)
                 except Exception:
                     pass
+            self._cleanup_analysis_day_stage()
             self._log("[分析] 已有重任务在运行，本次扫描取消，请稍后再试")
             return
         self._analysis_scan_thread.sig_log.connect(self._log)
@@ -4568,16 +4783,121 @@ class MainWindow(QMainWindow):
         self._analysis_scan_thread.start()
 
     def _on_analysis_scan_done(self, date_str, n):
-        """扫描该日完成：刷新归档列表/日历标记并保持当前日期。"""
+        """扫描该日完成：校验临时区 → 与旧归档一致则不替换，否则替换；失败保留原归档。"""
         btn = getattr(self, "_analysis_scan_btn", None)
         if btn is not None:
             btn.setEnabled(True)
-        self._log(f"[分析] {date_str} 扫描完成: {n} 只，已写入归档")
+        stage = getattr(self, "_analysis_day_stage", None)
+        if stage is not None:
+            ok, why = self._validate_analysis_day_stage(stage, date_str, n)
+            if ok:
+                try:
+                    if self._analysis_day_archive_equals(stage, date_str):
+                        self._log(f"[分析] {date_str} 校验通过：结果与现有归档一致，无需替换")
+                    else:
+                        self._commit_analysis_day_stage(stage, date_str)
+                        self._log(f"[分析] {date_str} 校验通过：已替换该日归档")
+                except Exception as e:
+                    ok, why = False, f"替换该日归档失败：{e}"
+            self._cleanup_analysis_day_stage()
+            if not ok:
+                self._log(f"[分析] {date_str} 扫描校验未通过，已保留原归档：{why}")
+                self._set_analysis_status(
+                    f"{date_str[4:6]}-{date_str[6:8]} 扫描未通过校验：{why}")
+                return
+        self._log(f"[分析] {date_str} 扫描完成: {n} 只")
         if getattr(self, "_analysis_mode", False):
             self._refresh_analysis_dates(keep_current=True)
 
+    def _cleanup_analysis_day_stage(self):
+        stage = getattr(self, "_analysis_day_stage", None)
+        if stage:
+            root = stage.get("root") or ""
+            if root and os.path.isdir(root):
+                try:
+                    import shutil as _sh
+                    _sh.rmtree(root, ignore_errors=True)
+                except Exception:
+                    pass
+        self._analysis_day_stage = None
+
+    def _validate_analysis_day_stage(self, stage, date_str, n):
+        """校验单日临时归档：文件存在、条数与本次命中一致、策略指纹一致（0 命中合法）。"""
+        from engine.history_archive import analysis_records_count, load_analysis_meta
+        root = stage.get("root") or ""
+        sname = stage.get("sname") or ""
+        h = stage.get("hash") or ""
+        cnt = analysis_records_count(root, sname, date_str)
+        if cnt is None:
+            return False, "新归档未生成"
+        if int(cnt) != int(n or 0):
+            return False, f"归档条数 {cnt} ≠ 本次命中 {n}"
+        meta = load_analysis_meta(root, sname, date_str) or {}
+        if h and str(meta.get("strategy_hash") or "") != h:
+            return False, "策略指纹不一致"
+        return True, ""
+
+    def _analysis_day_archive_equals(self, stage, date_str):
+        """新结果与现有该日归档是否一致（一致 → 不需要替换）。"""
+        from engine.history_archive import _date_dir, load_analysis_meta
+        import json
+        sname = stage.get("sname") or ""
+        root = stage.get("root") or ""
+
+        def _read(p):
+            if not os.path.exists(p):
+                return None
+            try:
+                with open(p, encoding="utf-8") as fh:
+                    return json.load(fh)
+            except Exception:
+                return None
+
+        old = _read(os.path.join(_date_dir(self._analysis_base_dir, sname, date_str), "分析.json"))
+        new = _read(os.path.join(_date_dir(root, sname, date_str), "分析.json"))
+        if old is None or new is None or old != new:
+            return False
+        om = load_analysis_meta(self._analysis_base_dir, sname, date_str) or {}
+        nm = load_analysis_meta(root, sname, date_str) or {}
+        return str(om.get("strategy_hash") or "") == str(nm.get("strategy_hash") or "")
+
+    def _commit_analysis_day_stage(self, stage, date_str):
+        from engine.history_archive import _date_dir
+        import shutil as _sh
+        sname = stage.get("sname") or ""
+        root = stage.get("root") or ""
+        src = _date_dir(root, sname, date_str)
+        dst = _date_dir(self._analysis_base_dir, sname, date_str)
+        if not os.path.isdir(src):
+            raise RuntimeError("临时归档不存在")
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.isdir(dst):
+            _sh.rmtree(dst, ignore_errors=True)
+        _sh.move(src, dst)
+
     def _on_analysis_scan_month(self):
-        """扫描本月交易日（补缺 + 可选仅重扫不一致归档）：后台线程 + 可取消 + 逐日日志/进度。"""
+        """扫描本月（补缺）：只扫还没归档的交易日。"""
+        self._start_analysis_month_scan(force=False)
+
+    def _on_analysis_rescan_month(self):
+        """重扫本月（覆盖）：先确认将覆盖的归档，再按当前策略全量重扫。"""
+        year = self._analysis_year_spin.value()
+        month = self._analysis_month_combo.currentIndex() + 1
+        st = self._analysis_month_archive_stats(year, month)
+        archived = int(st.get("archived") or 0)
+        hits = int(st.get("hits") or 0)
+        if archived > 0:
+            ans = QMessageBox.question(
+                self, "重扫本月（覆盖）",
+                f"将覆盖 {year}-{month:02d} 的 {archived} 天归档（现有 {hits} 条命中），"
+                "按当前策略重新计算。\n此操作不可撤销，是否继续？",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if ans != QMessageBox.Yes:
+                return
+        self._start_analysis_month_scan(force=True)
+
+    def _start_analysis_month_scan(self, force=False):
+        """扫描本月交易日（补缺 / 覆盖重扫）：后台线程 + 可取消 + 逐日日志/进度。"""
         sname = self._analysis_panel_strategy()
         strategy = self._strategies.get(sname) if sname else None
         if not strategy:
@@ -4598,8 +4918,7 @@ class MainWindow(QMainWindow):
         strategy_hash = self._analysis_strategy_hash(strategy)
         inconsistent = (self._analysis_month_inconsistent_dates(sname, year, month, strategy)
                         if strategy_hash else {})
-        force_all = bool(getattr(self, "_analysis_month_force_chk", None) is not None
-                         and self._analysis_month_force_chk.isChecked())
+        force_all = bool(force)
         if force_all:
             inconsistent = {}
         if inconsistent:
@@ -4640,11 +4959,30 @@ class MainWindow(QMainWindow):
             if dlg.exec_() != QDialog.Accepted:
                 self._log("[分析] 已取消不一致日期重扫，归档保持不变")
                 return
+        # 重扫本月：先扫到临时区，校验通过后才替换旧归档（失败/取消保留原归档）
+        stage_root = ""
+        if force_all:
+            import tempfile as _tempfile
+            try:
+                os.makedirs(self._analysis_base_dir, exist_ok=True)
+                stage_root = _tempfile.mkdtemp(
+                    prefix=".analysis_rescan_", dir=self._analysis_base_dir)
+            except Exception as e:
+                self._log(f"[分析] 重扫临时目录创建失败，已取消：{e}")
+                return
+            self._analysis_month_stage = {
+                "root": stage_root, "year": year, "month": month,
+                "sname": sname, "hash": strategy_hash}
         self._analysis_month_cancel_event = threading.Event()
-        self._analysis_month_btn.setEnabled(False)
+        self._analysis_month_sum_btn.setEnabled(False)
+        self._analysis_month_force_btn.setEnabled(False)
+        self._analysis_year_scan_btn.setEnabled(False)
         self._analysis_month_cancel_btn.setVisible(True)
         self._analysis_month_cancel_btn.setEnabled(True)
         self._analysis_month_progress.setText("准备中...")
+        self._analysis_month_bar.setVisible(True)
+        self._analysis_month_bar.setRange(0, 0)     # 还不知道总数：先忙碌动画
+        self._analysis_month_bar.setValue(0)
         overwrite_dates = set(inconsistent)
         if force_all:
             self._log(f"[分析] 全量重扫 {sname} {year}-{month:02d}：本月已归档日期也会按当前策略覆盖")
@@ -4657,15 +4995,19 @@ class MainWindow(QMainWindow):
         self._analysis_month_thread = _AnalysisMonthThread(
             self.scheduler, strategy, year, month, self._analysis_month_cancel_event,
             strategy_hash=strategy_hash, force_overwrite=force_all,
-            overwrite_dates=overwrite_dates)
+            overwrite_dates=overwrite_dates, archive_root=stage_root)
         if self._track_task("分析本月", kind="analysis", weight=2, thread=self._analysis_month_thread) is None:
-            self._analysis_month_btn.setEnabled(True)
+            self._analysis_month_sum_btn.setEnabled(True)
+            self._analysis_month_force_btn.setEnabled(True)
+            self._analysis_year_scan_btn.setEnabled(True)
             self._analysis_month_cancel_btn.setVisible(False)
             self._analysis_month_progress.setText("")
+            self._analysis_month_bar.setVisible(False)
             self._log("[分析] 已有重任务在运行，本次扫描取消，请稍后再试")
             QMessageBox.information(self, "正在忙",
                                     "当前已有下载/扫描等重任务在运行，本月扫描先取消了。\n\n"
-                                    "等它跑完再点一次「扫描本月交易日」即可。")
+                                    "等它跑完再点一次「本月汇总」即可。")
+            self._cleanup_analysis_month_stage()
             return
         self._analysis_month_thread.sig_log.connect(self._log)
         self._analysis_month_thread.sig_progress.connect(self._on_analysis_month_progress)
@@ -4676,21 +5018,55 @@ class MainWindow(QMainWindow):
         lbl = getattr(self, "_analysis_month_progress", None)
         if lbl is not None:
             lbl.setText(f"正在扫描 {ds[:4]}-{ds[4:6]}-{ds[6:8]}（{idx}/{total}）")
+        bar = getattr(self, "_analysis_month_bar", None)
+        if bar is not None:
+            bar.setRange(0, max(1, int(total or 0)))
+            bar.setValue(int(idx or 0))
 
     def _on_analysis_cancel_month(self):
         """取消本月扫描（线程在当日结束后停止）。"""
         ev = getattr(self, "_analysis_month_cancel_event", None)
         if ev is not None:
             ev.set()
+        yev = getattr(self, "_analysis_year_cancel_event", None)
+        if yev is not None:
+            yev.set()
         self._log("[分析] 已请求取消本月扫描，将在当前日结束后停止...")
         btn = getattr(self, "_analysis_month_cancel_btn", None)
         if btn is not None:
             btn.setEnabled(False)
 
     def _on_analysis_month_done(self, stats):
-        btn = getattr(self, "_analysis_month_btn", None)
+        # 重扫（临时区）→ 校验 → 通过才替换旧归档；失败/取消保留原归档
+        stage = getattr(self, "_analysis_month_stage", None)
+        stage_failed = False
+        if stage is not None:
+            ok, why = self._validate_analysis_month_stage(stats, stage)
+            if ok:
+                try:
+                    if not self._commit_analysis_month_stage(stage, stats):
+                        ok, why = False, "写入新归档失败"
+                except Exception as e:
+                    ok, why = False, f"替换旧归档失败：{e}"
+            self._cleanup_analysis_month_stage(stage)
+            if ok:
+                self._log("[分析] 重扫校验通过：已用新结果替换原归档")
+            else:
+                stage_failed = True
+                self._log(f"[分析] 重扫校验未通过，已保留原归档：{why}")
+                self._set_analysis_status(f"重扫未通过校验，已保留原归档：{why}")
+        btn = getattr(self, "_analysis_month_sum_btn", None)
         if btn is not None:
             btn.setEnabled(True)
+        fb = getattr(self, "_analysis_month_force_btn", None)
+        if fb is not None:
+            fb.setEnabled(True)
+        yb = getattr(self, "_analysis_year_scan_btn", None)
+        if yb is not None:
+            yb.setEnabled(True)
+        bar = getattr(self, "_analysis_month_bar", None)
+        if bar is not None:
+            bar.setVisible(False)
         cb = getattr(self, "_analysis_month_cancel_btn", None)
         if cb is not None:
             cb.setVisible(False)
@@ -4713,7 +5089,7 @@ class MainWindow(QMainWindow):
             self._log("[分析] " + "，".join(extra))
         # 一天都没真扫 → 把原因摆到状态栏并弹窗说明（否则「秒完成、扫描 0 天」很像是坏了）
         reason = analysis_month_noop_reason(stats)
-        if reason:
+        if reason and not stage_failed:
             self._log("[分析] " + reason.replace("\n", " "))
             self._set_analysis_status(reason.split("\n")[0])
             if self.isVisible() and not os.environ.get("PYTEST_CURRENT_TEST"):
@@ -4723,8 +5099,167 @@ class MainWindow(QMainWindow):
         if hint:
             self._log(f"[分析] {hint}")
             self._status.showMessage(hint)
+        if stage_failed:
+            return
         if getattr(self, "_analysis_mode", False):
             self._refresh_analysis_dates(keep_current=True)
+        try:
+            self._refresh_analysis_month_stats()
+        except Exception:
+            pass
+        # 扫完本月 → 自动切到「本月汇总」看结果
+        if (int(stats.get("scanned") or 0) > 0
+                and getattr(self, "_analysis_mode", False)):
+            try:
+                self._show_analysis_month_summary()
+            except Exception:
+                pass
+
+    # ── 重扫本月：临时区 → 校验 → 替换 ──────────────────────────────
+    def _cleanup_stale_analysis_stage_dirs(self):
+        """启动时清理上次异常退出残留的重扫临时区（.analysis_rescan_* / .analysis_day_*）。"""
+        try:
+            base = self._analysis_base_dir
+            if not base or not os.path.isdir(base):
+                return
+            stale = []
+            for name in os.listdir(base):
+                if not (name.startswith(".analysis_rescan_")
+                        or name.startswith(".analysis_day_")):
+                    continue
+                if os.path.isdir(os.path.join(base, name)):
+                    stale.append(name)
+            for name in stale:
+                import shutil as _sh
+                _sh.rmtree(os.path.join(base, name), ignore_errors=True)
+            if stale:
+                self._log(f"[分析] 已清理上次残留的重扫临时区 {len(stale)} 个")
+        except Exception:
+            pass
+
+    HOUSEKEEPING_INTERVAL_MS = 6 * 60 * 60 * 1000
+
+    def _init_housekeeping_timer(self):
+        """每 6 小时清一次磁盘残留；启动时另有 _cleanup_stale_analysis_stage_dirs 清临时区。"""
+        try:
+            from PyQt5.QtCore import QTimer
+            self._housekeeping_timer = QTimer(self)
+            self._housekeeping_timer.timeout.connect(self._housekeeping_tick)
+            self._housekeeping_timer.start(self.HOUSEKEEPING_INTERVAL_MS)
+            QTimer.singleShot(5000, self._housekeeping_tick)   # 启动后补一次（等界面出来）
+        except Exception:
+            pass
+
+    def _housekeeping_tick(self):
+        """清理旧日志 / 超龄分析临时区 / 超龄 .tmp。程序长时间开着也能自动收敛磁盘占用。"""
+        if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+            return {}
+        try:
+            from engine.housekeeping import run_housekeeping
+            active = []
+            for key in ("_analysis_month_stage", "_analysis_day_stage"):
+                st = getattr(self, key, None)
+                if st and st.get("root"):
+                    active.append(st["root"])
+            log_dir = os.path.join(str(ROOT_DIR), "logs")
+            data_dir = os.path.join(str(ROOT_DIR), "data")
+            res = run_housekeeping(self._analysis_base_dir, log_dir, data_dir,
+                                   active_stage_roots=active)
+            if res.get("staged") or res.get("logs") or res.get("tmp"):
+                self._log(
+                    f"[清理] 定时清理：分析临时区 {res.get('staged', 0)} 个 / "
+                    f"旧日志 {res.get('logs', 0)} 个（{res.get('log_bytes', 0) / 1048576:.1f} MB） / "
+                    f"残留 .tmp {res.get('tmp', 0)} 个")
+            return res
+        except Exception as e:
+            try:
+                self._log(f"[清理] 定时清理失败: {e}")
+            except Exception:
+                pass
+            return {}
+
+    def _cleanup_analysis_month_stage(self, stage=None):
+        stage = stage if stage is not None else getattr(self, "_analysis_month_stage", None)
+        if not stage:
+            return
+        root = stage.get("root") or ""
+        if root and os.path.isdir(root):
+            try:
+                import shutil as _sh
+                _sh.rmtree(root, ignore_errors=True)
+            except Exception:
+                pass
+        self._analysis_month_stage = None
+
+    def _validate_analysis_month_stage(self, stats, stage):
+        """校验重扫临时区。返回 (ok, 失败原因)。"""
+        from engine.history_archive import load_analysis_meta, analysis_records_count
+        sname = stage.get("sname") or ""
+        h = stage.get("hash") or ""
+        stage_root = stage.get("root") or ""
+        err = stats.get("error")
+        if err:
+            return False, f"扫描异常：{err}"
+        total_days = int(stats.get("total_days") or 0)
+        scanned = int(stats.get("scanned") or 0)
+        if scanned != total_days:
+            return False, f"应扫 {total_days} 天，实际扫了 {scanned} 天（可能被取消）"
+        if int(stats.get("nodata") or 0) > 0:
+            return False, f"本地数据不足 {stats.get('nodata')} 天"
+        total = int(stats.get("total") or 0)
+        if total <= 0:
+            return False, "月度 0 命中，说明结果有问题"
+        days = stats.get("days") or {}
+        if len(days) != total_days:
+            return False, f"归档天数 {len(days)} ≠ 应扫 {total_days} 天"
+        try:
+            if sum(int(v or 0) for v in days.values()) != total:
+                return False, "逐日命中合计与总数不一致"
+        except Exception:
+            return False, "逐日命中数据异常"
+        bad = []
+        for ds, n in days.items():
+            m = load_analysis_meta(stage_root, sname, ds) or {}
+            if str(m.get("strategy_hash") or "") != h:
+                bad.append(str(ds))
+                continue
+            if not str(m.get("data_date") or ""):
+                bad.append(str(ds))
+                continue
+            cnt = analysis_records_count(stage_root, sname, ds)
+            if cnt is None or int(cnt) != int(n or 0):
+                bad.append(str(ds))
+        if bad:
+            return False, "归档校验不通过：" + "、".join(bad[:5])
+        return True, ""
+
+    def _commit_analysis_month_stage(self, stage, stats):
+        """验证通过后：删除当月旧归档，把临时区的新归档搬入。"""
+        from engine.history_archive import list_dates_with_analysis_records, _date_dir
+        import shutil as _sh
+        base = self._analysis_base_dir
+        sname = stage.get("sname") or ""
+        stage_root = stage.get("root") or ""
+        year = int(stage.get("year") or 0)
+        month = int(stage.get("month") or 0)
+        prefix = "%04d%02d" % (year, month)
+        days = sorted((stats.get("days") or {}).keys())
+        # 先确认临时区的目录都在，再动旧的
+        for ds in days:
+            if not os.path.isdir(_date_dir(stage_root, sname, ds)):
+                return False
+        old = [d for d in list_dates_with_analysis_records(base, sname)
+               if str(d).startswith(prefix)]
+        for ds in old:
+            _sh.rmtree(_date_dir(base, sname, ds), ignore_errors=True)
+        for ds in days:
+            src = _date_dir(stage_root, sname, ds)
+            dst = _date_dir(base, sname, ds)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            if os.path.isdir(dst):
+                _sh.rmtree(dst, ignore_errors=True)
+            _sh.move(src, dst)
+        return True
 
     def _archive_scan_to_disk(self):
         """手动/盘中扫描完成后按策略落「盘中」归档（不覆盖盘后预筛选「预选」）。"""
@@ -4850,6 +5385,11 @@ class MainWindow(QMainWindow):
         if ev is not None and th is not None and th.isRunning():
             ev.set()
             self._log("[分析] 已退出分析视图，本月扫描将在当日结束后停止")
+        yth = getattr(self, "_analysis_year_thread", None)
+        yev = getattr(self, "_analysis_year_cancel_event", None)
+        if yev is not None and yth is not None and yth.isRunning():
+            yev.set()
+            self._log("[分析] 已退出分析视图，年度扫描将在当前日结束后停止")
         QTimer.singleShot(0, lambda: self._pin_kline_width_after_toggle(prev_right, prev_center))
 
 
@@ -5475,9 +6015,274 @@ class MainWindow(QMainWindow):
             if sel:
                 cur.setCurrentText(sel)
             cur.blockSignals(False)
+        self._sync_analysis_month_picker_width()
         self._refresh_analysis_dates()
 
+    # ── 分析页：按月归档状态 / 视图切换 ────────────────────────────────
+    def _analysis_month_archive_stats(self, year=None, month=None):
+        """所选年月的分析归档统计：交易日数 / 已归档天数 / 命中条数 / 最后归档日。"""
+        import calendar as _cal
+        from domain.calendar import is_trade_day
+        try:
+            year = int(year if year is not None else self._analysis_year_spin.value())
+            month = int(month if month is not None else self._analysis_month_combo.currentIndex() + 1)
+        except Exception:
+            return {"year": 0, "month": 0, "total_days": 0, "archived": 0,
+                    "hits": 0, "last": ""}
+        today = datetime.now().date()
+        try:
+            ndays = _cal.monthrange(year, month)[1]
+        except Exception:
+            ndays = 0
+        total = 0
+        for day in range(1, ndays + 1):
+            try:
+                d = datetime(year, month, day)
+            except ValueError:
+                continue
+            if d.date() > today or not is_trade_day(d):
+                continue
+            total += 1
+        out = {"year": year, "month": month, "total_days": total,
+               "archived": 0, "hits": 0, "last": ""}
+        try:
+            sname = self._analysis_panel_strategy() if hasattr(self, "_analysis_strat_combo") else ""
+        except Exception:
+            sname = ""
+        if not sname:
+            return out
+        try:
+            from engine.history_archive import (list_dates_with_analysis_records,
+                                                analysis_records_count)
+            prefix = "%04d%02d" % (year, month)
+            dates = [str(d) for d in list_dates_with_analysis_records(self._analysis_base_dir, sname)
+                     if str(d).startswith(prefix)]
+            hits = 0
+            for ds in dates:
+                n = analysis_records_count(self._analysis_base_dir, sname, ds)
+                hits += int(n or 0)
+            out.update(archived=len(dates), hits=hits, last=(max(dates) if dates else ""))
+        except Exception:
+            pass
+        return out
+
+    def _analysis_month_status_text(self, st=None):
+        st = st if st is not None else self._analysis_month_archive_stats()
+        total = int(st.get("total_days") or 0)
+        archived = int(st.get("archived") or 0)
+        hits = int(st.get("hits") or 0)
+        month = int(st.get("month") or (self._analysis_month_combo.currentIndex() + 1))
+        if total <= 0:
+            return "本月没有可扫描的交易日"
+        text = f"{month}月已归档 {archived}/{total} 天，命中 {hits} 条"
+        if archived < total:
+            text += f"（还差 {total - archived} 天）"
+        return text
+
+    def _refresh_analysis_month_stats(self):
+        # 日视图不需要月统计：直接返回，不读文件
+        if not getattr(self, "_analysis_month_view", False):
+            return None
+        st = self._analysis_month_archive_stats()
+        self._set_analysis_status(self._analysis_month_status_text(st))
+        return st
+
+    def _on_analysis_month_changed(self, *_args):
+        # 只有正在看月汇总时才更新那行月状态；日视图不动
+        if getattr(self, "_analysis_month_view", False):
+            self._refresh_analysis_month_stats()
+
+    def _shift_analysis_month(self, delta):
+        """上一月 / 下一月：改年月 → 自动加载该月汇总（缺天会自动补扫）。"""
+        y = int(self._analysis_year_spin.value())
+        m = self._analysis_month_combo.currentIndex() + 1
+        total = y * 12 + (m - 1) + int(delta)
+        ny, nm0 = divmod(total, 12)
+        self._analysis_year_spin.setValue(ny)
+        self._analysis_month_combo.setCurrentIndex(nm0)
+        self._on_analysis_month_summary()
+
+    def _on_analysis_prev_month(self):
+        self._shift_analysis_month(-1)
+
+    def _on_analysis_next_month(self):
+        self._shift_analysis_month(1)
+
+    def _sync_analysis_month_picker_width(self):
+        """上面「年+月」两个下拉的总宽 = 策略下拉框宽度。"""
+        pick = getattr(self, "_analysis_month_picker", None)
+        cb = getattr(self, "_analysis_strat_combo", None)
+        if pick is None or cb is None:
+            return
+        try:
+            w = max(150, cb.sizeHint().width())
+            cb.setFixedWidth(w)
+            pick.setFixedWidth(w)
+        except Exception:
+            pass
+
+    # ── 年度扫描（跨两行按钮；点开选年份 → 年度补缺）──────────────────
+    def _fill_analysis_year_menu(self):
+        menu = getattr(self, "_analysis_year_menu", None)
+        if menu is None:
+            return
+        menu.clear()
+        cur = datetime.now().year
+        for y in range(cur, 2014, -1):
+            act = menu.addAction(f"{y}年")
+            act.setData(int(y))
+
+    def _on_analysis_year_menu_triggered(self, action):
+        try:
+            year = int(action.data())
+        except Exception:
+            return
+        self._on_analysis_year_scan(year)
+
+    def _analysis_year_archive_stats(self, year=None):
+        """所选年份的分析归档统计：年内交易日数 / 已归档天数 / 命中条数。"""
+        from domain.calendar import is_trade_day
+        try:
+            year = int(year if year is not None else self._analysis_year_spin.value())
+        except Exception:
+            return {"year": 0, "total_days": 0, "archived": 0, "hits": 0, "last": ""}
+        today = datetime.now().date()
+        total = 0
+        d = datetime(year, 1, 1)
+        while d.year == year:
+            if d.date() <= today and is_trade_day(d):
+                total += 1
+            d += timedelta(days=1)
+        out = {"year": year, "total_days": total, "archived": 0, "hits": 0, "last": ""}
+        try:
+            sname = self._analysis_panel_strategy() if hasattr(self, "_analysis_strat_combo") else ""
+        except Exception:
+            sname = ""
+        if not sname:
+            return out
+        try:
+            from engine.history_archive import (list_dates_with_analysis_records,
+                                                analysis_records_count)
+            prefix = "%04d" % year
+            dates = [str(d) for d in list_dates_with_analysis_records(self._analysis_base_dir, sname)
+                     if str(d).startswith(prefix)]
+            hits = 0
+            for ds in dates:
+                hits += int(analysis_records_count(self._analysis_base_dir, sname, ds) or 0)
+            out.update(archived=len(dates), hits=hits, last=(max(dates) if dates else ""))
+        except Exception:
+            pass
+        return out
+
+    def _analysis_year_status_text(self, st=None):
+        st = st if st is not None else self._analysis_year_archive_stats()
+        year = int(st.get("year") or self._analysis_year_spin.value())
+        total = int(st.get("total_days") or 0)
+        archived = int(st.get("archived") or 0)
+        hits = int(st.get("hits") or 0)
+        if total <= 0:
+            return f"{year}年没有可扫描的交易日"
+        return f"{year}年已归档 {archived}/{total} 天，命中 {hits} 条"
+
+    def _on_analysis_year_scan(self, year):
+        """年度补缺：缺哪月补哪月；完成后只把状态行提示为年度归档统计。"""
+        sname = self._analysis_panel_strategy()
+        strategy = self._strategies.get(sname) if sname else None
+        if not strategy:
+            self._log("[分析] 年度扫描：没有选中策略")
+            return
+        th = getattr(self, "_analysis_year_thread", None)
+        mth = getattr(self, "_analysis_month_thread", None)
+        if (th is not None and th.isRunning()) or (mth is not None and mth.isRunning()):
+            self._log("[分析] 已有本月/年度扫描在运行，本次年度扫描忽略")
+            return
+        st = self._analysis_year_archive_stats(year)
+        total = int(st.get("total_days") or 0)
+        if total <= 0:
+            self._set_analysis_status(self._analysis_year_status_text(st))
+            return
+        archived = int(st.get("archived") or 0)
+        if archived >= total:
+            self._set_analysis_status(self._analysis_year_status_text(st))
+            self._log(f"[分析] {year}年已归档 {archived}/{total} 天，无需补扫")
+            return
+        strategy = self._reload_analysis_strategy(sname) or strategy
+        strategy_hash = self._analysis_strategy_hash(strategy)
+        self._analysis_year_scan_year = int(year)
+        self._analysis_year_cancel_event = threading.Event()
+        self._analysis_month_sum_btn.setEnabled(False)
+        self._analysis_month_force_btn.setEnabled(False)
+        self._analysis_year_scan_btn.setEnabled(False)
+        self._analysis_month_cancel_btn.setVisible(True)
+        self._analysis_month_cancel_btn.setEnabled(True)
+        self._analysis_month_progress.setText("年度补缺扫描准备中...")
+        self._analysis_month_bar.setVisible(True)
+        self._analysis_month_bar.setRange(0, 0)
+        self._analysis_month_bar.setValue(0)
+        self._log(f"[分析] 年度补缺扫描 {year} 年：缺 {total - archived} 天，"
+                  "按当前策略补扫（已有归档跳过）...")
+        self._analysis_year_thread = _AnalysisYearThread(
+            self.scheduler, strategy, year, self._analysis_year_cancel_event,
+            strategy_hash=strategy_hash)
+        if self._track_task("分析年度", kind="analysis", weight=2,
+                            thread=self._analysis_year_thread) is None:
+            self._analysis_month_sum_btn.setEnabled(True)
+            self._analysis_month_force_btn.setEnabled(True)
+            self._analysis_year_scan_btn.setEnabled(True)
+            self._analysis_month_cancel_btn.setVisible(False)
+            self._analysis_month_progress.setText("")
+            self._analysis_month_bar.setVisible(False)
+            self._log("[分析] 已有重任务在运行，本次年度扫描取消，请稍后再试")
+            return
+        self._analysis_year_thread.sig_log.connect(self._log)
+        self._analysis_year_thread.sig_progress.connect(self._on_analysis_month_progress)
+        self._analysis_year_thread.sig_done.connect(self._on_analysis_year_done)
+        self._analysis_year_thread.start()
+
+    def _on_analysis_year_done(self, stats):
+        self._analysis_month_sum_btn.setEnabled(True)
+        self._analysis_month_force_btn.setEnabled(True)
+        self._analysis_year_scan_btn.setEnabled(True)
+        self._analysis_month_cancel_btn.setVisible(False)
+        self._analysis_month_cancel_btn.setEnabled(True)
+        self._analysis_month_bar.setVisible(False)
+        lbl = getattr(self, "_analysis_month_progress", None)
+        if lbl is not None:
+            lbl.setText("年度补缺完成: 扫描 {} 天 / 入选 {} 只".format(
+                stats.get("scanned", 0), stats.get("total", 0)))
+        self._log("[分析] 年度扫描完成: 扫描 {} 天 / 入选 {} 只 / 跳过已归档 {} / "
+                  "数据不足 {}".format(stats.get("scanned", 0), stats.get("total", 0),
+                                     stats.get("skipped", 0), stats.get("nodata", 0)))
+        try:
+            ys = self._analysis_year_archive_stats(
+                getattr(self, "_analysis_year_scan_year", None))
+            self._set_analysis_status(self._analysis_year_status_text(ys))
+        except Exception:
+            pass
+
     def _on_analysis_month_summary(self):
+        """本月汇总（按钮）：缺的交易日先自动补扫（补缺）→ 补完再显示汇总。"""
+        sname = self._analysis_panel_strategy()
+        if not sname:
+            return
+        th = getattr(self, "_analysis_month_thread", None)
+        if th is not None and th.isRunning():
+            self._log("[分析] 本月扫描正在运行，结束后会自动显示本月汇总")
+            self._analysis_month_after_scan = "summary"
+            return
+        st = self._analysis_month_archive_stats()
+        total = int(st.get("total_days") or 0)
+        archived = int(st.get("archived") or 0)
+        if total > 0 and archived < total:
+            miss = total - archived
+            self._log(f"[分析] {st.get('month', '')}月缺 {miss} 个交易日归档，"
+                      "自动补扫（补缺）后再汇总…")
+            self._analysis_month_after_scan = "summary"
+            self._start_analysis_month_scan(force=False)
+            return
+        self._show_analysis_month_summary()
+
+    def _show_analysis_month_summary(self):
         """本月汇总：合并当月全部归档命中记录，一次命中一行；点击进K线按行内日期标 U/P。"""
         sname = self._analysis_panel_strategy()
         if not sname:
@@ -5533,11 +6338,7 @@ class MainWindow(QMainWindow):
             _it = QTableWidgetItem(self._format_score(score))
             _it.setTextAlignment(Qt.AlignCenter)
             self._analysis_table.setItem(r, 6, _it)
-        days = len({r.get("date") for r in records})
-        if records:
-            self._set_analysis_status(f"{year}-{month:02d} 共 {len(records)} 条命中（{days} 个交易日）")
-        else:
-            self._set_analysis_status(f"{year}-{month:02d} 无归档记录，可先扫描本月交易日")
+        self._refresh_analysis_month_stats()   # 只显示一行月状态
         self._status.showMessage(f"分析模式 — {year}-{month:02d} 月汇总共 {len(records)} 条命中")
         btn = getattr(self, "_analysis_scan_btn", None)
         if btn is not None:
@@ -5546,6 +6347,13 @@ class MainWindow(QMainWindow):
         self._request_fwd_async(fwd_missing, {"numeric": False, "items": fwd_items})
         self._finish_table_fill(self._analysis_table)
         self._prefetch_realtime_overlay([r.get("code", "") for r in records])
+
+    def _set_analysis_date_text(self, date_str):
+        """日期按钮文字：YY.MM.DD（如 26.07.08）；点它打开日历。"""
+        btn = getattr(self, "_analysis_date_btn", None)
+        s = str(date_str or "")
+        if btn is not None and len(s) == 8 and s.isdigit():
+            btn.setText(f"{s[2:4]}.{s[4:6]}.{s[6:8]}")
 
     def _on_prev_analysis_date(self):
         if self._analysis_date_idx > 0:
@@ -5559,6 +6367,7 @@ class MainWindow(QMainWindow):
 
     def _on_analysis_date_clicked(self, date_str):
         self._analysis_month_view = False  # 任何日期导航退出月汇总视图
+        self._set_analysis_date_text(date_str)
         strategy = self._analysis_panel_strategy()
         if not strategy:
             return
@@ -5635,7 +6444,7 @@ class MainWindow(QMainWindow):
         btn = getattr(self, "_analysis_scan_btn", None)
         if btn is not None:
             btn.setEnabled(True)
-            btn.setText("重新扫描该日" if has_archive else "扫描该日")
+            btn.setText("重扫当日" if has_archive else "扫描该日")
         date_label = f"{date_str[:4]}-{date_str[4:6]}-{date_str[6:8]}"
         if real:
             state = "已归档" if has_archive else "无归档"
@@ -5828,6 +6637,7 @@ class MainWindow(QMainWindow):
         """
         self._ov_concept_worker = None
         self._ov_concept_finalized_day = ""
+        self._ov_concept_members_workers = {}
         timer = QTimer(self)
         timer.setInterval(self._OVERVIEW_CONCEPT_MS)
         timer.timeout.connect(self._overview_concept_tick)
@@ -5999,6 +6809,85 @@ class MainWindow(QMainWindow):
             self._refresh_overview_card()
         except Exception:
             pass
+
+    # ── Top5 概念 → 点一行展开成分股 ─────────────────────────────────────────
+    def _on_overview_concept_clicked(self, name):
+        """Top5 概念点一行 → 后台取该板块成分股 + 每只涨跌幅，回填展开面板。"""
+        name = str(name or "").strip()
+        if not name:
+            return
+        workers = getattr(self, "_ov_concept_members_workers", None)
+        if workers is None:
+            workers = self._ov_concept_members_workers = {}
+        w = workers.get(name)
+        if w is not None and w.isRunning():
+            return
+        self._start_overview_concept_members_worker(name)
+
+    def _start_overview_concept_members_worker(self, name):
+        svc = self._overview_concept_service()
+        if svc is None:
+            self._log("[概念] 取成分股暂不可用：未配置同花顺 Key")
+            return False
+        try:
+            name_map = self._current_name_map()
+        except Exception:
+            name_map = {}
+        workers = getattr(self, "_ov_concept_members_workers", None)
+        if workers is None:
+            workers = self._ov_concept_members_workers = {}
+        w = workers.get(name)
+        if w is not None and w.isRunning():
+            return False
+        worker = _OverviewConceptMembersWorker(svc, name, name_map, parent=self)
+        worker.sig_done.connect(self._on_overview_concept_members_done)
+        worker.sig_error.connect(self._on_overview_concept_members_error)
+        workers[name] = worker
+        worker.start()
+        return True
+
+    def _on_overview_concept_members_done(self, res):
+        res = res if isinstance(res, dict) else {}
+        name = str(res.get("name") or "")
+        workers = getattr(self, "_ov_concept_members_workers", None) or {}
+        w = workers.pop(name, None)
+        if w is not None:
+            try:
+                w.deleteLater()
+            except Exception:
+                pass
+        card = getattr(self, "_overview_card", None)
+        if card is not None and name:
+            card.show_concept_members(res)      # 卡片自己判断是否仍是当前展开的概念
+        if res.get("error"):
+            self._log(f"[概念] 取「{name}」成分股失败: {res.get('error')}")
+
+    def _on_overview_concept_members_error(self, msg):
+        self._log(f"[概念] 取成分股异常: {msg}")
+
+    def _on_concept_stock_clicked(self, code, name):
+        """点 Top5 展开的成分股 → 最右侧看 K 线。"""
+        code = str(code or "")
+        if not code:
+            return
+        try:
+            self._show_kline(code, str(name or code))
+        except Exception as e:
+            self._log(f"[概念] 打开 K 线失败: {e}")
+
+    def _on_concept_stock_menu(self, code, name, pos):
+        """右键 Top5 展开的成分股 → 加入/删除自选。"""
+        code = str(code or "")
+        if not code:
+            return
+        name = str(name or code)
+        from PyQt5.QtWidgets import QMenu
+        menu = QMenu(self)
+        act = menu.addAction(
+            ("删除自选" if code in self._watchlist else "加入自选") + f" [{name}]")
+        chosen = menu.exec_(pos)
+        if chosen == act:
+            self._toggle_watch_stock(code, name)
 
     # ── 四大指数报价/家数（公开数据，后台拉取）──────────────────────────────
     _INDEX_QUOTE_MS = 10 * 60 * 1000        # 盘中每 10 分钟一次
@@ -6646,6 +7535,13 @@ class MainWindow(QMainWindow):
             "limit": self._overview_limit_data(),
             "concept": self._overview_concept_data(),
         })
+        # 成分股面板开着 → 跟着本轮刷新再取一次（涨跌幅保持最新）
+        try:
+            nm = self._overview_card.expanded_concept_name()
+            if nm:
+                self._start_overview_concept_members_worker(nm)
+        except Exception:
+            pass
 
     def _overview_fg_data(self):
         service = getattr(self, "emotion_service", None)
@@ -6789,6 +7685,12 @@ class MainWindow(QMainWindow):
     def _set_analysis_status(self, text):
         """更新分析命中统计，并显示在左侧状态区（分析状态行）。"""
         self._analysis_status_text = str(text or "")
+        lbl = getattr(self, "_analysis_status_label", None)
+        if lbl is not None:
+            try:
+                lbl.setText(self._analysis_status_text)
+            except Exception:
+                pass
         self._refresh_left_status_area()
 
     def _refresh_left_status_area(self):

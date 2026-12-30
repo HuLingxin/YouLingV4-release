@@ -68,6 +68,7 @@ engine/fear_greed.py
 engine/feature_extractor.py
 engine/history_archive.py
 engine/holiday_verify.py
+engine/housekeeping.py
 engine/image_host.py
 engine/index_breadth.py
 engine/industry_fallback.py

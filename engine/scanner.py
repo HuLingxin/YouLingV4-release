@@ -16,6 +16,7 @@ from config import (DEFAULT_MAX_BARS_PREFILTER, DEFAULT_MAX_BARS_SCAN,
                     DEFAULT_MIN_BARS, DEFAULT_STOCK_READ_TIMEOUT_S,
                     DEFAULT_L1_CHUNK_TIMEOUT_S)
 from deadline import call_with_deadline
+from l1_worker import kline_upto
 
 
 # 标注固定加权（右键"加入正确/加入错误"后生效）
@@ -357,13 +358,10 @@ class Scanner:
                 code, _fpath = item
 
                 def _work():
-                    _df = self.provider.get_kline(code, DEFAULT_MAX_BARS_PREFILTER, adjust=adj_mode)
-                    if _df is None or len(_df) < DEFAULT_MIN_BARS:
+                    _df = kline_upto(self.provider, code, DEFAULT_MAX_BARS_PREFILTER,
+                                     DEFAULT_MIN_BARS, adj_mode, target_date)
+                    if _df is None:
                         return False
-                    if target_date and str(_df.iloc[-1]["date"]) > target_date:
-                        _df = _df[_df["date"] <= target_date].tail(DEFAULT_MAX_BARS_PREFILTER)
-                        if _df is None or len(_df) < DEFAULT_MIN_BARS:
-                            return False
                     return bool(strategy.prefilter(_df))
 
                 try:
@@ -498,10 +496,11 @@ class Scanner:
                 if log_callback:
                     log_callback("[L2] 已取消")
                 break
+            # 历史日期：800 根只够回看约 3 年（→2023-09）；更早的年份要自动放大窗口
             df = call_with_deadline(
-                self.provider.get_kline, DEFAULT_STOCK_READ_TIMEOUT_S,
-                code, DEFAULT_MAX_BARS_SCAN,
-                adjust=adj_mode, default=None)
+                kline_upto, DEFAULT_STOCK_READ_TIMEOUT_S,
+                self.provider, code, DEFAULT_MAX_BARS_SCAN, DEFAULT_MIN_BARS,
+                adj_mode, target_date, default=None)
             if progress_callback:
                 progress_callback(idx + 1, len(candidates), code)
             if df is None or len(df) < DEFAULT_MIN_BARS:
@@ -685,9 +684,9 @@ class Scanner:
                     log_callback("[L2] 已取消")
                 break
             df = call_with_deadline(
-                self.provider.get_kline, DEFAULT_STOCK_READ_TIMEOUT_S,
-                cd, DEFAULT_MAX_BARS_SCAN,
-                adjust=adj_mode, default=None)
+                kline_upto, DEFAULT_STOCK_READ_TIMEOUT_S,
+                self.provider, cd, DEFAULT_MAX_BARS_SCAN, DEFAULT_MIN_BARS,
+                adj_mode, target_date, default=None)
             if progress_callback:
                 progress_callback(idx + 1, total, cd)
             if df is None or len(df) < DEFAULT_MIN_BARS:

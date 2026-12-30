@@ -12,7 +12,8 @@ from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QSpinBox, QTabWidget,
-    QTableWidget, QTableWidgetItem, QTextEdit, QVBoxLayout, QWidget,
+    QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit,
+    QVBoxLayout, QWidget,
 )
 
 from config import APP_VERSION, ROOT_DIR
@@ -34,6 +35,80 @@ _NET_MODE_ITEMS = (
     ("自定义代理", net_egress.MODE_MANUAL),
 )
 
+
+def mask_secret(text) -> str:
+    """密钥显示遮罩：只留最后 4 位，其余打码（不改变真实值）。"""
+    s = str(text or "")
+    if not s:
+        return ""
+    if len(s) <= 4:
+        return "••••"
+    return "••••••" + s[-4:]
+
+
+class _SecretDelegate(QStyledItemDelegate):
+    """Key / Token 列：平时画遮罩文本；双击进入编辑时仍是真实值（item 文本不变）。"""
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.reveal = False
+
+    def set_reveal(self, on):
+        self.reveal = bool(on)
+
+    def initStyleOption(self, option, index):
+        super().initStyleOption(option, index)
+        if not self.reveal:
+            option.text = mask_secret(option.text)
+
+
+class _FuyaoKeyTestWorker(SafeWorker):
+    """「测试 Key」：在后台向同花顺发一个只读快照请求，验证 Key 是否可用。"""
+
+    sig_done = pyqtSignal(object)
+
+    def __init__(self, key, parent=None):
+        super().__init__(parent)
+        self._key = str(key or "")
+
+    def _run(self):
+        try:
+            from engine.concept import fuyao
+            client = fuyao.FuyaoClient(api_key=self._key, logger=lambda m: None)
+            rows = client.stock_snapshot(thscodes=["600519.SH"])
+            self.sig_done.emit({"ok": bool(rows),
+                                "detail": "同花顺接口可用" if rows else "接口返回空数据"})
+        except Exception as e:
+            self.sig_done.emit({"ok": False, "detail": str(e)[:200]})
+
+
+class _PushTestWorker(SafeWorker):
+    """「发送测试推送」：给每个非空 Token 发一条测试消息。"""
+
+    sig_done = pyqtSignal(object)
+
+    def __init__(self, tokens, parent=None):
+        super().__init__(parent)
+        self._tokens = list(tokens or [])
+
+    def _run(self):
+        try:
+            from engine.push_engine import send_push
+        except Exception as e:
+            self.sig_done.emit({"ok": 0, "total": len(self._tokens), "error": str(e)})
+            return
+        ok = 0
+        for tok in self._tokens:
+            try:
+                if send_push(tok, "有灵选股 · 测试推送",
+                             "这是一条来自设置页的测试消息；看到它说明推送渠道可用。",
+                             template="markdown"):
+                    ok += 1
+            except Exception:
+                pass
+        self.sig_done.emit({"ok": ok, "total": len(self._tokens)})
+
+
 class SettingsDialog(QDialog):
     """分类设置弹窗 — QTabWidget 六大标签页。"""
 
@@ -42,6 +117,11 @@ class SettingsDialog(QDialog):
         self._mw = main_window
         self._s = main_window._settings
         self._initial_tab = str(initial_tab or "")
+        # 旧标签名兼容（改名后旧调用/旧代码仍能跳到对应页）
+        self._initial_tab = {
+            "更新": "启动与更新", "数据源与性能": "数据源", "选股范围": "选股与策略",
+            "策略参数": "选股与策略", "K线图表": "显示", "外观": "显示", "推送通知": "推送",
+        }.get(self._initial_tab, self._initial_tab)
         self.setWindowTitle("设置")
         self._restore_dialog_size()
         self._init_ui()
@@ -52,6 +132,7 @@ class SettingsDialog(QDialog):
                     self._tabs.setCurrentIndex(idx)
                     break
         self._load()
+        self._after_load_dirty_state()
         main_window._update_dialog = self
         self.finished.connect(lambda _result: self._save_dialog_size())
         self.finished.connect(lambda _result: setattr(main_window, "_update_dialog", None))
@@ -139,6 +220,24 @@ class SettingsDialog(QDialog):
         main_lay = QVBoxLayout(self)
         main_lay.setContentsMargins(pad, pad, pad, pad)
         main_lay.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        # 顶部搜索：输入关键词 → 跳到匹配的分组（P0）
+        search_row = QHBoxLayout()
+        search_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        self._search_edit = QLineEdit()
+        self._search_edit.setPlaceholderText("搜索设置（如：字体、Key、推送、性能）…")
+        self._search_edit.setClearButtonEnabled(True)
+        self._search_edit.textChanged.connect(self._on_settings_search)
+        search_row.addWidget(self._search_edit, 1)
+        self._show_secrets_check = QCheckBox("显示密钥")
+        self._show_secrets_check.setToolTip(
+            "默认把 Key / Token 显示为 ••••（不动真实值）；勾上才显示明文，方便核对")
+        self._show_secrets_check.toggled.connect(self._on_show_secrets_toggled)
+        search_row.addWidget(self._show_secrets_check)
+        main_lay.addLayout(search_row)
+        self._search_info = QLabel("")
+        self._search_info.setVisible(False)
+        self._search_info.setWordWrap(True)
+        main_lay.addWidget(self._search_info)
         self._tabs = QTabWidget()
         main_lay.addWidget(self._tabs)
 
@@ -163,6 +262,20 @@ class SettingsDialog(QDialog):
         self._ds_combo.addItems(["Eltdx", "TDX"])
         self._ds_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_combo"]))
         conn_form.addRow("数据引擎:", self._ds_combo)
+        self._conn_test_btn = QPushButton("测试数据源连接")
+        self._conn_test_btn.setStyleSheet(self._dialog_btn_qss())
+        self._conn_test_btn.setToolTip(
+            "在后台检测各数据源连接（与主界面顶部「检测」同一套），结果见主界面状态灯与日志")
+        self._conn_test_btn.clicked.connect(self._on_test_data_connection)
+        self._conn_test_label = QLabel("")
+        self._conn_test_label.setStyleSheet(
+            f"color:{self._tokens_now()['text_muted']};"
+            f"font-size:{fs(theme_tokens.FONT['sm'])}px;")
+        conn_test_row = QHBoxLayout()
+        conn_test_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        conn_test_row.addWidget(self._conn_test_btn)
+        conn_test_row.addWidget(self._conn_test_label, 1)
+        conn_form.addRow("", conn_test_row)
         self._conn_group.layout().addLayout(conn_form)
         t1.addWidget(self._conn_group)
 
@@ -180,6 +293,8 @@ class SettingsDialog(QDialog):
         self._ds_key_table.verticalHeader().setVisible(False)
         self._ds_key_table.setSelectionBehavior(QTableWidget.SelectRows)
         self._ds_key_group.layout().addWidget(self._ds_key_table)
+        self._ds_secret_del = _SecretDelegate(self._ds_key_table)
+        self._ds_key_table.setItemDelegateForColumn(1, self._ds_secret_del)
 
         ds_btn_row = QHBoxLayout()
         ds_btn_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
@@ -199,8 +314,20 @@ class SettingsDialog(QDialog):
         ds_get.setToolTip("打开同花顺金融数据「API Key 管理」页面")
         ds_get.clicked.connect(self._on_open_fuyao_key_page)
         ds_btn_row.addWidget(ds_get)
+        ds_test = QPushButton("测试 Key")
+        ds_test.setMinimumHeight(scaled_size(theme_tokens.SPACE["xxl"]))
+        ds_test.setStyleSheet(self._dialog_btn_qss())
+        ds_test.setToolTip("用表里第一行非空 Key 向同花顺发一个只读请求，验证 Key 是否可用")
+        ds_test.clicked.connect(self._on_test_fuyao_key)
+        ds_btn_row.addWidget(ds_test)
         ds_btn_row.addStretch()
         self._ds_key_group.layout().addLayout(ds_btn_row)
+        self._ds_key_test_label = QLabel("")
+        self._ds_key_test_label.setWordWrap(True)
+        self._ds_key_test_label.setStyleSheet(
+            f"color:{self._tokens_now()['text_muted']};"
+            f"font-size:{fs(theme_tokens.FONT['sm'])}px;")
+        self._ds_key_group.layout().addWidget(self._ds_key_test_label)
 
         ds_hint = QLabel(
             "同花顺（Fuyao）数据接口 Key：概念板块追踪用它取官方成分表、官方板块指数校核"
@@ -229,33 +356,6 @@ class SettingsDialog(QDialog):
         perf_form.addRow("性能模式:", self._perf_combo)
         self._perf_group.layout().addLayout(perf_form)
         t1.addWidget(self._perf_group)
-
-        # --- 启动：开机自启动 + 自启动时的窗口方式（互斥，必选其一）---
-        self._startup_group = self._new_group("启动")
-        startup_form = self._form()
-        self._autostart_check = QCheckBox("开机自启动")
-        self._autostart_check.setToolTip(
-            "登录 Windows 后自动打开本软件。写入当前用户的启动项，不需要管理员权限；"
-            "取消勾选即移除该项。")
-        startup_form.addRow(self._autostart_check)
-
-        self._boot_min_check = QCheckBox("最小化启动")
-        self._boot_max_check = QCheckBox("最大化窗口")
-        self._boot_min_check.setToolTip("自启动时不显示主窗口，只驻留托盘；双击托盘图标可打开主界面")
-        self._boot_max_check.setToolTip("自启动时正常显示主界面（与手动双击打开一致）")
-        boot_row = QHBoxLayout()
-        boot_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
-        boot_row.addWidget(self._boot_min_check)
-        boot_row.addWidget(self._boot_max_check)
-        boot_row.addStretch()
-        # 互斥且必选其一：QButtonGroup 排他后，点已选中项不会取消（勾选框外观的单选行为）
-        self._boot_group = QButtonGroup(self)
-        self._boot_group.setExclusive(True)
-        self._boot_group.addButton(self._boot_min_check)
-        self._boot_group.addButton(self._boot_max_check)
-        startup_form.addRow("启动方式:", boot_row)
-        self._startup_group.layout().addLayout(startup_form)
-        t1.addWidget(self._startup_group)
 
         # --- 网络：HTTP 出口（推送 / 配图上传 / 休市日校准 / 一键更新共用同一条出口）---
         # 加这一组的原因：urllib 默认会读系统代理，Clash 退出后注册表里残留的
@@ -301,7 +401,7 @@ class SettingsDialog(QDialog):
         t1.addWidget(self._net_group)
 
         t1.addStretch()
-        self._add_scroll_tab(tab1, "数据源与性能")
+        self._add_scroll_tab(tab1, "数据源")
 
         # --- Tab2: 选股范围 ---
         tab2 = QWidget()
@@ -324,25 +424,37 @@ class SettingsDialog(QDialog):
         board_grid.addWidget(self._chk_xst, 1, 2)
         self._board_group.layout().addLayout(board_grid)
         t2.addWidget(self._board_group)
-        t2.addStretch()
-        self._add_scroll_tab(tab2, "选股范围")
 
-        # --- Tab3: 策略参数 ---
-        tab_params = QWidget()
-        t_params = self._page_layout(tab_params)
+        # --- 同一页：策略参数 ---
         self._param_group = self._new_group("策略参数")
         params_lay = QVBoxLayout()
         params_lay.setContentsMargins(0, 0, 0, 0)
         params_lay.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
         self._param_group.layout().addLayout(params_lay)
         self._strategy_params_layout = params_lay  # 保存引用以便刷新
-        t_params.addWidget(self._param_group)
-        t_params.addStretch()
-        self._add_scroll_tab(tab_params, "策略参数")
+        t2.addWidget(self._param_group)
+        t2.addStretch()
+        self._add_scroll_tab(tab2, "选股与策略")
 
-        # --- Tab4: K线图表 ---
+        # --- Tab3: 显示（字体与主题 + K线图表）---
         tab_kline = QWidget()
         t_kline = self._page_layout(tab_kline)
+        self._look_group = self._new_group("字体与主题")
+        ft = self._form()
+        self._font_scale_spin = QSpinBox()
+        self._font_scale_spin.setRange(80, 150)
+        self._font_scale_spin.setValue(100)
+        self._font_scale_spin.setSuffix("%")
+        self._font_scale_spin.setSingleStep(5)
+        self._font_scale_spin.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_num"]))
+        ft.addRow("字体缩放:", self._font_scale_spin)
+        self._theme_combo = QComboBox()
+        self._theme_combo.addItems(["浅色", "深色"])
+        self._theme_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_narrow"]))
+        ft.addRow("主题颜色:", self._theme_combo)
+        self._look_group.layout().addLayout(ft)
+        t_kline.addWidget(self._look_group)
+
         self._ma_group = self._new_group("均线")
         self._chk_ma = QCheckBox("显示均线 (MA)")
         self._chk_ma.setChecked(True)
@@ -387,9 +499,9 @@ class SettingsDialog(QDialog):
         self._kline_show_group.layout().addLayout(bars_form)
         t_kline.addWidget(self._kline_show_group)
         t_kline.addStretch()
-        self._add_scroll_tab(tab_kline, "K线图表")
+        self._add_scroll_tab(tab_kline, "显示")
 
-        # --- Tab5: 推送通知 ---
+        # --- Tab4: 推送 ---
         tab_push = QWidget()
         t_push = self._page_layout(tab_push)
         self._channel_group = self._new_group("推送渠道")
@@ -403,6 +515,8 @@ class SettingsDialog(QDialog):
         self._token_table.verticalHeader().setVisible(False)
         self._token_table.setSelectionBehavior(QTableWidget.SelectRows)
         self._channel_group.layout().addWidget(self._token_table)
+        self._token_secret_del = _SecretDelegate(self._token_table)
+        self._token_table.setItemDelegateForColumn(1, self._token_secret_del)
 
         token_btn_row = QHBoxLayout()
         token_btn_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
@@ -416,8 +530,20 @@ class SettingsDialog(QDialog):
         btn_del.setStyleSheet(self._dialog_btn_qss())
         btn_del.clicked.connect(self._on_del_token)
         token_btn_row.addWidget(btn_del)
+        btn_test_push = QPushButton("发送测试推送")
+        btn_test_push.setMinimumHeight(scaled_size(theme_tokens.SPACE["xxl"]))
+        btn_test_push.setStyleSheet(self._dialog_btn_qss())
+        btn_test_push.setToolTip("向表里所有非空 Token 各发一条测试消息（会消耗一次推送额度）")
+        btn_test_push.clicked.connect(self._on_test_push)
+        token_btn_row.addWidget(btn_test_push)
         token_btn_row.addStretch()
         self._channel_group.layout().addLayout(token_btn_row)
+        self._push_test_label = QLabel("")
+        self._push_test_label.setWordWrap(True)
+        self._push_test_label.setStyleSheet(
+            f"color:{self._tokens_now()['text_muted']};"
+            f"font-size:{fs(theme_tokens.FONT['sm'])}px;")
+        self._channel_group.layout().addWidget(self._push_test_label)
         t_push.addWidget(self._channel_group)
 
         self._push_img_group = self._new_group("K线图附件")
@@ -443,33 +569,39 @@ class SettingsDialog(QDialog):
         self._push_img_group.layout().addWidget(img_hint)
         t_push.addWidget(self._push_img_group)
         t_push.addStretch()
-        self._add_scroll_tab(tab_push, "推送通知")
+        self._add_scroll_tab(tab_push, "推送")
 
-        # --- Tab6: 外观 ---
-        tab_look = QWidget()
-        t_look = self._page_layout(tab_look)
-        self._look_group = self._new_group("字体与主题")
-        ft = self._form()
-        self._font_scale_spin = QSpinBox()
-        self._font_scale_spin.setRange(80, 150)
-        self._font_scale_spin.setValue(100)
-        self._font_scale_spin.setSuffix("%")
-        self._font_scale_spin.setSingleStep(5)
-        self._font_scale_spin.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_num"]))
-        ft.addRow("字体缩放:", self._font_scale_spin)
-        self._theme_combo = QComboBox()
-        self._theme_combo.addItems(["浅色", "深色"])
-        self._theme_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_narrow"]))
-        ft.addRow("主题颜色:", self._theme_combo)
-        self._look_group.layout().addLayout(ft)
-        t_look.addWidget(self._look_group)
-        t_look.addStretch()
-        self._add_scroll_tab(tab_look, "外观")
-
-        # --- Tab7: 更新 ---
+        # --- Tab5: 启动与更新 ---
         tab_update = QWidget()
         t_update = self._page_layout(tab_update)
-        self._update_group = self._new_group("版本与令牌")
+        # 启动（从原「数据源与性能」页搬来）：开机自启动 + 自启动时的窗口方式（互斥）
+        self._startup_group = self._new_group("启动")
+        startup_form = self._form()
+        self._autostart_check = QCheckBox("开机自启动")
+        self._autostart_check.setToolTip(
+            "登录 Windows 后自动打开本软件。写入当前用户的启动项，不需要管理员权限；"
+            "取消勾选即移除该项。")
+        startup_form.addRow(self._autostart_check)
+
+        self._boot_min_check = QCheckBox("最小化启动")
+        self._boot_max_check = QCheckBox("最大化窗口")
+        self._boot_min_check.setToolTip("自启动时不显示主窗口，只驻留托盘；双击托盘图标可打开主界面")
+        self._boot_max_check.setToolTip("自启动时正常显示主界面（与手动双击打开一致）")
+        boot_row = QHBoxLayout()
+        boot_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        boot_row.addWidget(self._boot_min_check)
+        boot_row.addWidget(self._boot_max_check)
+        boot_row.addStretch()
+        # 互斥且必选其一：QButtonGroup 排他后，点已选中项不会取消（勾选框外观的单选行为）
+        self._boot_group = QButtonGroup(self)
+        self._boot_group.setExclusive(True)
+        self._boot_group.addButton(self._boot_min_check)
+        self._boot_group.addButton(self._boot_max_check)
+        startup_form.addRow("启动方式:", boot_row)
+        self._startup_group.layout().addLayout(startup_form)
+        t_update.addWidget(self._startup_group)
+
+        self._update_group = self._new_group("更新")
         update_form = self._form()
         self._update_current_lbl = QLabel(APP_VERSION)
         update_form.addRow("当前版本:", self._update_current_lbl)
@@ -480,6 +612,7 @@ class SettingsDialog(QDialog):
         self._update_token_edit.setToolTip(
             "只读、仅授权发布仓的细粒度令牌，保存在 data/settings.ini，不要外传")
         self._update_token_edit.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_combo"]))
+        self._update_token_edit.setEchoMode(QLineEdit.Password)
         update_form.addRow("更新令牌:", self._update_token_edit)
         self._update_group.layout().addLayout(update_form)
         t_update.addWidget(self._update_group)
@@ -521,12 +654,21 @@ class SettingsDialog(QDialog):
         self._update_log.setStyleSheet(
             f"font-family: Consolas; font-size: {fs(theme_tokens.FONT['sm'])}px;")
         t_update.addWidget(self._update_log, 1)
-        self._add_scroll_tab(tab_update, "更新")
+        self._add_scroll_tab(tab_update, "启动与更新")
 
         # --- 底部按钮 ---
         self._style_settings_groups()
         btn_row = QHBoxLayout()
         btn_row.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        self._reset_tab_btn = QPushButton("恢复本页默认")
+        self._reset_tab_btn.setStyleSheet(self._dialog_btn_qss())
+        self._reset_tab_btn.setToolTip("把当前这一页的选项改回默认值（密钥/Token 不动），点「保存」后生效")
+        self._reset_tab_btn.clicked.connect(self._on_reset_defaults)
+        btn_row.addWidget(self._reset_tab_btn)
+        self._dirty_label = QLabel("")
+        self._dirty_label.setStyleSheet(
+            f"color:{self._tokens_now().get('warn', '#d29922')}; font-size:{fs(theme_tokens.FONT['base'])}px;")
+        btn_row.addWidget(self._dirty_label)
         btn_row.addStretch()
         btn_ok = QPushButton("保存")
         btn_ok.setMinimumSize(scaled_size(theme_tokens.SIZE["btn_min_w"]), scaled_size(theme_tokens.SIZE["btn_h"]))
@@ -539,6 +681,7 @@ class SettingsDialog(QDialog):
         btn_cancel.clicked.connect(self.reject)
         btn_row.addWidget(btn_cancel)
         main_lay.addLayout(btn_row)
+        self._wire_dirty_tracking()
 
     def _save_update_settings(self):
         """保存更新令牌（其余更新项只有运行时语义，不需要持久化）。"""
@@ -622,6 +765,217 @@ class SettingsDialog(QDialog):
         from PyQt5.QtCore import QUrl
         from PyQt5.QtGui import QDesktopServices
         QDesktopServices.openUrl(QUrl("https://fuyao.aicubes.cn/admin/"))
+
+    # ── P0：搜索 / 密钥打码 / 未保存提示 / 恢复本页默认 ─────────────────────────
+    def _on_show_secrets_toggled(self, on):
+        """「显示密钥」开关：切换 Key/Token 列的遮罩与密文输入框。"""
+        on = bool(on)
+        for d in (getattr(self, "_ds_secret_del", None), getattr(self, "_token_secret_del", None)):
+            if d is not None:
+                d.set_reveal(on)
+        for tbl in (getattr(self, "_ds_key_table", None), getattr(self, "_token_table", None)):
+            if tbl is not None:
+                tbl.viewport().update()
+        mode = QLineEdit.Normal if on else QLineEdit.Password
+        for ed in (getattr(self, "_update_token_edit", None), getattr(self, "_push_secret_edit", None)):
+            if ed is not None:
+                ed.setEchoMode(mode)
+
+    def _tab_index_of_group(self, group):
+        for i in range(self._tabs.count()):
+            sa = self._tabs.widget(i)
+            page = sa.widget() if hasattr(sa, "widget") else None
+            if page is not None and (page is group or page.isAncestorOf(group)):
+                return i
+        return -1
+
+    def _group_search_text(self, group):
+        parts = [str(getattr(group, "_title", ""))]
+        for w in group.findChildren(QLabel):
+            parts.append(w.text())
+        for w in group.findChildren(QCheckBox):
+            parts.append(w.text())
+        for w in group.findChildren(QPushButton):
+            parts.append(w.text())
+        for w in group.findChildren(QComboBox):
+            for i in range(w.count()):
+                parts.append(w.itemText(i))
+        return " ".join(p for p in parts if p).lower()
+
+    def _on_settings_search(self, text):
+        """顶部搜索：按各组标题+文字找匹配，跳到第一个命中并标记分组。"""
+        q = str(text or "").strip().lower()
+        hl = getattr(self, "_search_highlight", None)
+        if hl is not None:
+            try:
+                hl.set_marker("", "")
+            except Exception:
+                pass
+            self._search_highlight = None
+        if not q:
+            self._search_info.setVisible(False)
+            return
+        matches = [g for g in getattr(self, "_groups", ()) if q in self._group_search_text(g)]
+        if not matches:
+            self._search_info.setText("没有找到匹配的设置")
+            self._search_info.setVisible(True)
+            return
+        chosen = matches[0]
+        # 标签名也匹配 → 优先跳该页第一组
+        for i in range(self._tabs.count()):
+            if q in self._tabs.tabText(i).lower():
+                for g in matches:
+                    if self._tab_index_of_group(g) == i:
+                        chosen = g
+                        break
+                break
+        ti = self._tab_index_of_group(chosen)
+        if ti >= 0:
+            self._tabs.setCurrentIndex(ti)
+            try:
+                self._tabs.widget(ti).ensureWidgetVisible(chosen, 0, 24)
+            except Exception:
+                pass
+            try:
+                chosen.set_marker("● ", self._tokens_now().get("primary", "#2ea043"))
+                self._search_highlight = chosen
+            except Exception:
+                pass
+        names = "、".join(str(getattr(g, "_title", "")) for g in matches[:5])
+        self._search_info.setText(
+            f"匹配 {len(matches)} 个分组：{names}" + (" …" if len(matches) > 5 else ""))
+        self._search_info.setVisible(True)
+
+    # ---- 未保存提示 ----
+    def _wire_dirty_tracking(self):
+        change = self._on_dirty_changed
+        for w in (self._tdx_path_edit, self._net_proxy_edit, self._update_token_edit,
+                  self._push_secret_edit):
+            w.textChanged.connect(change)
+        for c in (self._ds_combo, self._perf_combo, self._net_mode_combo,
+                  self._adj_combo, self._kline_bars_combo, self._theme_combo):
+            c.currentIndexChanged.connect(change)
+        for w in (self._chk_sh, self._chk_sz, self._chk_cy, self._chk_kc, self._chk_st,
+                  self._chk_xst, self._chk_ma, self._chk_ma5, self._chk_ma10, self._chk_ma20,
+                  self._chk_ma60, self._chk_mp, self._chk_push_image,
+                  self._autostart_check):
+            w.toggled.connect(change)
+        self._font_scale_spin.valueChanged.connect(change)
+        self._token_table.itemChanged.connect(change)
+        self._ds_key_table.itemChanged.connect(change)
+
+    def _on_dirty_changed(self, *_args):
+        self._refresh_dirty_state()
+
+    def _snapshot_state(self):
+        def _cells(tbl):
+            return tuple(
+                tuple((tbl.item(r, c).text() if tbl.item(r, c) else "")
+                      for c in range(tbl.columnCount()))
+                for r in range(tbl.rowCount()))
+        params = {}
+        try:
+            params = {k: w.text() for k, w in self._collect_param_widgets().items()}
+        except Exception:
+            pass
+        return {
+            "tdx": self._tdx_path_edit.text().strip(),
+            "ds": self._ds_combo.currentText(),
+            "perf": self._perf_combo.currentText(),
+            "net_mode": self._net_mode_value(),
+            "net_proxy": self._net_proxy_edit.text().strip(),
+            "adj": self._adj_combo.currentText(),
+            "boards": (self._chk_sh.isChecked(), self._chk_sz.isChecked(),
+                       self._chk_cy.isChecked(), self._chk_kc.isChecked(),
+                       self._chk_st.isChecked(), self._chk_xst.isChecked()),
+            "ma": (self._chk_ma.isChecked(), self._chk_ma5.isChecked(),
+                   self._chk_ma10.isChecked(), self._chk_ma20.isChecked(),
+                   self._chk_ma60.isChecked()),
+            "mp": self._chk_mp.isChecked(),
+            "bars": self._kline_bars_combo.currentText(),
+            "font": self._font_scale_spin.value(),
+            "theme": self._theme_combo.currentText(),
+            "token_table": _cells(self._token_table),
+            "ds_key_table": _cells(self._ds_key_table),
+            "push_image": self._chk_push_image.isChecked(),
+            "push_secret": self._push_secret_edit.text(),
+            "update_token": self._update_token_edit.text(),
+            "autostart": self._autostart_check.isChecked(),
+            "boot_min": self._boot_min_check.isChecked(),
+            "params": tuple(sorted(params.items())),
+        }
+
+    def _after_load_dirty_state(self):
+        self._dirty_tracking = True
+        try:
+            for w in self._collect_param_widgets().values():
+                w.textChanged.connect(self._on_dirty_changed)
+        except Exception:
+            pass
+        self._base_state = self._snapshot_state()
+        self._refresh_dirty_state()
+
+    def _refresh_dirty_state(self):
+        if not getattr(self, "_dirty_tracking", False):
+            return
+        base = getattr(self, "_base_state", None)
+        if base is None:
+            return
+        cur = self._snapshot_state()
+        n = sum(1 for k, v in cur.items() if v != base.get(k))
+        label = getattr(self, "_dirty_label", None)
+        if label is not None:
+            label.setText(f"有 {n} 项未保存" if n else "")
+        try:
+            self.setWindowTitle("设置 *" if n else "设置")
+        except Exception:
+            pass
+
+    def _on_reset_defaults(self):
+        i = self._tabs.currentIndex()
+        title = self._tabs.tabText(i)
+        ans = QMessageBox.question(
+            self, "恢复本页默认",
+            f"把「{title}」这一页恢复为默认值？\n（Key / Token 不会清空；点「保存」后才生效）",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if ans != QMessageBox.Yes:
+            return
+        self._reset_tab_to_defaults(i)
+
+    def _reset_tab_to_defaults(self, index):
+        """把第 index 页的选项改回默认（Key/Token 不动），不落盘。"""
+        if index == 0:      # 数据源
+            self._ds_combo.setCurrentText("Eltdx")
+            self._perf_combo.setCurrentText("自动")
+            i = self._net_mode_combo.findData(net_egress.MODE_AUTO)
+            if i >= 0:
+                self._net_mode_combo.setCurrentIndex(i)
+            self._net_proxy_edit.setText("")
+        elif index == 1:    # 选股与策略
+            for chk, default in ((self._chk_sh, True), (self._chk_sz, True),
+                                 (self._chk_cy, True), (self._chk_kc, False),
+                                 (self._chk_st, False), (self._chk_xst, False)):
+                chk.setChecked(default)
+            strat = getattr(self._mw, "_current_strategy", None)
+            if strat is not None and getattr(strat, "params", None):
+                for k, edit in self._collect_param_widgets().items():
+                    info = strat.params.get(k)
+                    if isinstance(info, dict) and "default" in info:
+                        edit.setText(str(info.get("default")))
+        elif index == 2:    # 显示
+            self._font_scale_spin.setValue(100)
+            self._theme_combo.setCurrentText("浅色")
+            self._adj_combo.setCurrentText("前复权")
+            self._chk_ma.setChecked(True)
+            for chk in (self._chk_ma5, self._chk_ma10, self._chk_ma20, self._chk_ma60):
+                chk.setChecked(True)
+            self._chk_mp.setChecked(True)
+            self._kline_bars_combo.setCurrentText("默认")
+        elif index == 3:    # 推送
+            self._chk_push_image.setChecked(True)
+        elif index == 4:    # 启动与更新
+            self._boot_max_check.setChecked(True)
+        self._refresh_dirty_state()
 
     def _on_add_datasource(self):
         row = self._ds_key_table.rowCount()
@@ -936,6 +1290,17 @@ class SettingsDialog(QDialog):
         # 应用主题
         self._mw._apply_theme()
         self._apply_kline_view_bars()
+        # 已保存反馈：主窗口状态栏 toast + 弹窗底部标记
+        try:
+            if getattr(self._mw, "_status", None) is not None:
+                self._mw._status.showMessage("✓ 设置已保存", 4000)
+        except Exception:
+            pass
+        try:
+            self._dirty_tracking = False
+            self._dirty_label.setText("✓ 已保存")
+        except Exception:
+            pass
         self.accept()
 
     def _apply_kline_view_bars(self):
@@ -1019,5 +1384,88 @@ class SettingsDialog(QDialog):
         self._net_probe_worker = None
         try:
             self._net_test_btn.setEnabled(True)
+        except Exception:
+            pass
+
+    # ── P0：三个「测试」按钮 ────────────────────────────────────────────────
+    def _on_test_data_connection(self):
+        """测试数据源连接：复用主窗口顶部「检测」那套（后台线程，结果见状态灯/日志）。"""
+        fn = getattr(self._mw, "_request_source_detect", None)
+        if not callable(fn):
+            self._conn_test_label.setText("当前环境不支持连接检测")
+            return
+        try:
+            started = fn(reason="设置-测试连接", force=True)
+        except Exception as e:
+            self._conn_test_label.setText(f"检测失败：{e}")
+            return
+        self._conn_test_label.setText(
+            "已发起检测，结果见主界面状态灯与日志" if started else "检测已在运行中")
+
+    def _on_test_fuyao_key(self):
+        """测试表里第一行非空 Key。"""
+        key = ""
+        for row in range(self._ds_key_table.rowCount()):
+            it = self._ds_key_table.item(row, 1)
+            if it is not None and it.text().strip():
+                key = it.text().strip()
+                break
+        if not key:
+            self._ds_key_test_label.setText(
+                "请先填写同花顺 Key（没有 Key 可点「怎么获取 Key？」）")
+            return
+        w = getattr(self, "_key_test_worker", None)
+        if w is not None and w.isRunning():
+            return
+        self._ds_key_test_label.setText("正在测试 Key…")
+        w = _FuyaoKeyTestWorker(key, self)
+        w.sig_done.connect(self._on_fuyao_key_tested)
+        w.sig_error.connect(lambda m: self._ds_key_test_label.setText("测试失败：" + str(m)))
+        w.finished.connect(lambda: setattr(self, "_key_test_worker", None))
+        self._key_test_worker = w
+        w.start()
+
+    def _on_fuyao_key_tested(self, res):
+        res = res if isinstance(res, dict) else {}
+        if res.get("ok"):
+            self._ds_key_test_label.setText(
+                "✓ Key 可用（" + str(res.get("detail") or "") + "）")
+        else:
+            self._ds_key_test_label.setText(
+                "✗ Key 不可用：" + str(res.get("detail") or ""))
+        try:
+            self._mw._log("[设置] 同花顺 Key 测试: " +
+                          ("可用" if res.get("ok") else "不可用"))
+        except Exception:
+            pass
+
+    def _on_test_push(self):
+        """给表里所有非空 Token 发一条测试消息。"""
+        tokens = []
+        for row in range(self._token_table.rowCount()):
+            it = self._token_table.item(row, 1)
+            if it is not None and it.text().strip():
+                tokens.append(it.text().strip())
+        if not tokens:
+            self._push_test_label.setText("请先填写推送 Token（+ 添加）")
+            return
+        w = getattr(self, "_push_test_worker", None)
+        if w is not None and w.isRunning():
+            return
+        self._push_test_label.setText(f"正在发送测试推送（{len(tokens)} 个渠道）…")
+        w = _PushTestWorker(tokens, self)
+        w.sig_done.connect(self._on_push_tested)
+        w.sig_error.connect(lambda m: self._push_test_label.setText("测试失败：" + str(m)))
+        w.finished.connect(lambda: setattr(self, "_push_test_worker", None))
+        self._push_test_worker = w
+        w.start()
+
+    def _on_push_tested(self, res):
+        res = res if isinstance(res, dict) else {}
+        ok = int(res.get("ok") or 0)
+        total = int(res.get("total") or 0)
+        self._push_test_label.setText(f"测试推送已发送：成功 {ok}/{total} 个渠道")
+        try:
+            self._mw._log("[设置] 测试推送: 成功 %d/%d" % (ok, total))
         except Exception:
             pass

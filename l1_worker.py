@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """L1 多进程 worker — 子进程独立加载策略与数据源，避免 GIL 串行。
 
 仅在 scanner L1 预筛阶段使用；worker 不依赖 PyQt，可被 spawn 子进程安全 import。
@@ -48,17 +48,42 @@ def _prefilter_item(item, target_date=None):
     code = item[0]
 
     def _work():
-        df = _PROVIDER.get_kline(code, _MAX_BARS, adjust=_ADJ)
-        if df is None or len(df) < _MIN_BARS:
+        df = kline_upto(_PROVIDER, code, _MAX_BARS, _MIN_BARS, _ADJ, target_date)
+        if df is None:
             return False
-        if target_date:
-            if str(df.iloc[-1]["date"]) > target_date:
-                df = df[df["date"] <= target_date].tail(_MAX_BARS)
-                if df is None or len(df) < _MIN_BARS:
-                    return False
         return bool(_STRATEGY.prefilter(df))
 
     try:
         return bool(call_with_deadline(_work, DEFAULT_STOCK_READ_TIMEOUT_S, default=False))
     except Exception:
         return False
+
+
+def kline_upto(provider, code, max_bars, min_bars, adj, target_date=None):
+    """取截至 target_date 的 K 线（L1 预筛用）；不足 min_bars 返回 None。
+
+    历史日期扫描：默认只取 200 根（约 10 个月）。若目标日在较早月份，
+    截到 target_date 后只剩几十根 < min_bars，会**把所有正常股票误筛掉**
+    （表现为 6 月整月 0 只、7 月只有 200 根窗口能覆盖的月底几天才有结果）。
+    所以截完不够时按 2 倍逐步扩大取数窗口，直到够 min_bars 或到达上限。
+    """
+    df = provider.get_kline(code, max_bars, adjust=adj)
+    if df is None or len(df) < min_bars:
+        return None
+    if target_date and str(df.iloc[-1]["date"]) > target_date:
+        cut = df[df["date"] <= target_date].tail(max_bars)
+        need = max_bars
+        widest = len(df)
+        while (cut is None or len(cut) < min_bars) and need < 6400:
+            need = need * 2
+            wide = provider.get_kline(code, need, adjust=adj)
+            if wide is None:
+                break
+            if len(wide) == widest:
+                break                       # 已经取到数据起点，再扩也没有更多
+            widest = len(wide)
+            cut = wide[wide["date"] <= target_date].tail(max_bars)
+        if cut is None or len(cut) < min_bars:
+            return None
+        return cut
+    return df

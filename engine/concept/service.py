@@ -285,6 +285,61 @@ class ConceptService:
                 skip.add(key)
         return pct, ("local-realtime" if pct else ""), skip
 
+    def pct_for_codes(self, thscodes) -> Tuple[Dict[str, float], str, set]:
+        """指定股票（如某板块成分股）的当日涨跌幅 → ({6位代码: pct}, 来源, 上市首日集合)。
+
+        与 fetch_pct 的区别：只向同花顺要这几只的快照（每批 500 只，约 0.2 秒），
+        不为一个板块去拉全市场 5575 只（约 5.5 秒）。无 Key 时退回本地实时行情。
+        """
+        codes, seen = [], set()
+        for c in (thscodes or ()):
+            s = str(c or "").strip().upper()
+            if s and s not in seen:
+                seen.add(s)
+                codes.append(s)
+        if not codes:
+            return {}, "", set()
+        if self._client is not None:
+            try:
+                rows = self._client.stock_snapshot(thscodes=codes)
+            except FuyaoError as e:
+                self._log("[概念追踪] 官方成分股快照失败，改用本地行情：%s" % e)
+            else:
+                pct = {}
+                for r in rows:
+                    code = cp.norm_code(r.get("thscode") or r.get("ticker"))
+                    val = cp.pick_pct(r)
+                    if code and val is not None:
+                        pct[code] = val
+                if pct:
+                    return pct, "fuyao-snapshot", cp.listing_day_codes(rows)
+                self._log("[概念追踪] 官方成分股快照返回 0 条，改用本地行情")
+        six = [c for c in (cp.norm_code(x) for x in codes) if c]
+        getter = self._quotes_fetcher or getattr(self._provider, "get_realtime_quotes", None)
+        if callable(getter) and six:
+            try:
+                quotes = getter(six) or {}
+            except Exception as e:
+                self._log("[概念追踪] 本地成分股行情失败：%s" % e)
+                quotes = {}
+            pct, skip = {}, set()
+            for code, quote in quotes.items():
+                key = cp.norm_code(code)
+                if not key:
+                    continue
+                try:
+                    price = float(quote.get("price") or 0.0)
+                    prev = float(quote.get("prev_close") or 0.0)
+                except (TypeError, ValueError, AttributeError):
+                    continue
+                if price > 0 and prev > 0:
+                    pct[key] = (price / prev - 1.0) * 100.0
+                if cp.is_listing_day(quote):
+                    skip.add(key)
+            if pct:
+                return pct, "local-realtime", skip
+        return {}, "", set()
+
     def official_index_pct(self) -> Dict[str, float]:
         """官方板块指数当日涨跌幅（**当日排序/绘图主源**）；无 Key / 失败时返回空表。
 

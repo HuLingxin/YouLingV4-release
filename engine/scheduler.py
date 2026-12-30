@@ -2528,7 +2528,8 @@ class TaskScheduler:
             log_callback(msg)
     def run_screen_for_date(self, strategy, date_str: str, log_callback=None,
                             strategy_hash: str = "",
-                            cancel_event=None, data_latest: str = "") -> int:
+                            cancel_event=None, data_latest: str = "",
+                            archive_root: str = "") -> int:
         """按指定策略扫描指定日期并落归档（分析面板「扫描该日」用）。
 
         筛选口径：全市场 L1+L2、含 P 日确认（首次止跌，或停顿重启后再次止跌的
@@ -2585,7 +2586,8 @@ class TaskScheduler:
                 if not isinstance(sig.meta, dict):
                     sig.meta = {}
                 sig.meta["strategy"] = sname
-            root = os.path.dirname(self.data_dir)
+            # archive_root：重扫用的临时归档根（先落 staging、校验通过才替换正式归档）
+            root = archive_root or os.path.dirname(self.data_dir)
             stocks = [{"code": s.code, "name": s.name, "tag": s.tag,
                        "market": s.market, "pct_chg": s.pct_chg, "score": s.score,
                        "strategy": sname, "date": s.date}
@@ -2606,7 +2608,7 @@ class TaskScheduler:
                             log_callback=None, progress_callback=None,
                             cancel_event=None, strategy_hash: str = "",
                             force_overwrite: bool = False,
-                            overwrite_dates=None) -> dict:
+                            overwrite_dates=None, archive_root: str = "") -> dict:
         """批量扫描某年某月全部交易日并落「分析」归档（分析面板「扫描本月」用）。
 
         规则：跳过非交易日、跳过今天之后；已有分析归档时默认跳过（补缺），
@@ -2699,10 +2701,11 @@ class TaskScheduler:
                 stats["stale"] += 1
                 _log(f"[扫描本月] {ds} 存在空档归档（写入时数据未覆盖该日），"
                      "数据已到位，重扫覆盖")
+            _kw = {"archive_root": archive_root} if archive_root else {}
             n = self.run_screen_for_date(strategy, ds, log_callback=_log,
                                          strategy_hash=strategy_hash,
                                          cancel_event=cancel_event,
-                                         data_latest=data_latest)
+                                         data_latest=data_latest, **_kw)
             stats["scanned"] += 1
             stats["total"] += n
             stats["days"][ds] = n
@@ -2715,6 +2718,38 @@ class TaskScheduler:
         _log(f"[扫描本月] 完成: 扫描 {stats['scanned']} 天 / 入选 {stats['total']} 只 / "
              f"跳过已有分析 {stats['skipped']} / 非交易日 {stats['nontrade']} / "
              f"未来 {stats['future']}{_tail}")
+        return stats
+
+    def run_screen_for_year(self, strategy, year: int, log_callback=None,
+                            progress_callback=None, cancel_event=None,
+                            strategy_hash: str = "") -> dict:
+        """年度补缺：逐月调用 run_screen_for_month(补缺)，已有归档的交易日跳过。"""
+        stats = {"scanned": 0, "skipped": 0, "future": 0, "nontrade": 0,
+                 "total": 0, "total_days": 0, "days": {}, "nodata": 0,
+                 "stale": 0, "months": 0}
+        if not getattr(strategy, "name", ""):
+            return stats
+
+        def _log(msg):
+            if log_callback:
+                log_callback(msg)
+
+        _log(f"[扫描年度] {year} 年：逐月补缺（已归档的交易日跳过）...")
+        for month in range(1, 13):
+            if cancel_event is not None and cancel_event.is_set():
+                _log("[扫描年度] 用户取消")
+                break
+            m = self.run_screen_for_month(
+                strategy, year, month, log_callback=log_callback,
+                progress_callback=progress_callback, cancel_event=cancel_event,
+                strategy_hash=strategy_hash, force_overwrite=False)
+            for k in ("scanned", "skipped", "future", "nontrade", "total",
+                      "total_days", "nodata", "stale"):
+                stats[k] += int(m.get(k) or 0)
+            stats["days"].update(m.get("days") or {})
+            stats["months"] += 1
+        _log(f"[扫描年度] 完成: 扫描 {stats['scanned']} 天 / 入选 {stats['total']} 只 / "
+             f"跳过已归档 {stats['skipped']} / 数据不足 {stats['nodata']}")
         return stats
 
     def run_push_now(self, strategies: list = None, notify: bool = True):
@@ -3192,4 +3227,3 @@ class TaskScheduler:
 
     # 兼容 timedelta import for _job_data_sync
     from datetime import timedelta as _td
-

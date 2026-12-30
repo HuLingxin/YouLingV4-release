@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """市场总览（左栏唯一内容区，扁平原生风格，可滚动）。
 
 结构：贪恐量表 + 三大指数 + 涨跌停比例条 + Top5 概念，纵向铺满。
@@ -35,6 +35,37 @@ class _ShrinkLabel(QLabel):
 
     def minimumSizeHint(self):
         return QSize(0, super().minimumSizeHint().height())
+
+
+class _ClickLabel(_ShrinkLabel):
+    """可点的标签（Top5 概念行：点一下展开成分股）。"""
+
+    clicked = pyqtSignal()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(e)
+
+
+class _ConceptMemberRow(QWidget):
+    """成分股一行：左键 → 右侧看 K 线；右键 → 加入/删除自选。"""
+
+    clicked = pyqtSignal()
+    menu_requested = pyqtSignal(object)      # 右键的全局坐标 QPoint
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.clicked.emit()
+        super().mousePressEvent(e)
+
+    def contextMenuEvent(self, e):
+        self.menu_requested.emit(e.globalPos())
+        e.accept()
 
 
 def format_pct(v) -> tuple:
@@ -148,6 +179,9 @@ class OverviewCard(QWidget):
     """左栏总览：扁平分区 + 贪恐/涨跌停原位可展开图表（复用 EmotionPanel 引擎）。"""
 
     conceptRefreshRequested = pyqtSignal()   # 点了 Top5 概念右边的「刷新」
+    conceptClicked = pyqtSignal(str)         # 点了 Top5 某概念（请求展开成分股）
+    conceptStockClicked = pyqtSignal(str, str)          # 点成分股 (code, name) → 右侧看 K 线
+    conceptStockMenuRequested = pyqtSignal(str, str, object)   # 右键成分股 (code, name, pos) → 自选菜单
 
     def __init__(self, parent=None, is_dark=True, data_dir="", provider=None,
                  v1_loader=None, log_cb=None, settings=None):
@@ -394,8 +428,15 @@ class OverviewCard(QWidget):
         lay.addLayout(top_head)
         self._up_title = QLabel("涨幅榜")
         self._down_title = QLabel("跌幅榜")
-        self._up_rows = self._add_concept_rows(lay, self._up_title)
-        self._down_rows = self._add_concept_rows(lay, self._down_title)
+        self._concept_lay = lay
+        self._concept_names = {"up": [], "down": []}
+        self._concept_row_layouts = {"up": [], "down": []}
+        self._concept_expanded = ""
+        self._concept_detail_res = None
+        self._up_rows = self._add_concept_rows(lay, self._up_title, "up")
+        self._down_rows = self._add_concept_rows(lay, self._down_title, "down")
+        self._build_concept_detail()
+        lay.addWidget(self._concept_detail)
         lay.addStretch(1)
 
         self._scroll.setWidget(content)
@@ -403,9 +444,9 @@ class OverviewCard(QWidget):
         self._build_engine()
         self._apply_static_styles()
 
-    def _add_concept_rows(self, lay, title):
+    def _add_concept_rows(self, lay, title, kind="up"):
         title.setStyleSheet(
-            f"color:{self._pal()['text_muted']};font-size:{fs(11)}px;")
+            f"color:{self._pal()['text_muted']};font-size:{fs(12)}px;")
         lay.addWidget(title)
         rows = []
         for i in range(_CONCEPT_TOP):
@@ -413,16 +454,173 @@ class OverviewCard(QWidget):
             row.setSpacing(6)
             rk = _ShrinkLabel(f"{i + 1}")
             rk.setFixedWidth(fs(14))
-            nl = _ShrinkLabel("")
+            nl = _ClickLabel("")
             nl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
-            gl = _ShrinkLabel("")
+            nl.setCursor(Qt.PointingHandCursor)
+            nl.setToolTip("点击查看该概念的成分股")
+            gl = _ClickLabel("")
             gl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            gl.setCursor(Qt.PointingHandCursor)
+            gl.setToolTip("点击查看该概念的成分股")
+            nl.clicked.connect(lambda k=kind, idx=i: self._on_concept_row_clicked(k, idx))
+            gl.clicked.connect(lambda k=kind, idx=i: self._on_concept_row_clicked(k, idx))
             row.addWidget(rk)
             row.addWidget(nl, 1)
             row.addWidget(gl)
             lay.addLayout(row)
+            self._concept_row_layouts[kind].append(row)
             rows.append((rk, nl, gl))
         return rows
+
+    def _build_concept_detail(self):
+        """Top5 概念 → 点某行后在行下方展开的「成分股」面板（默认隐藏）。"""
+        self._concept_detail = QWidget()
+        self._concept_detail.hide()
+        dv = QVBoxLayout(self._concept_detail)
+        dv.setContentsMargins(0, 2, 0, 4)
+        dv.setSpacing(3)
+        dh = QHBoxLayout()
+        dh.setSpacing(6)
+        self._concept_detail_title = QLabel("")
+        dh.addWidget(self._concept_detail_title, 1)
+        self._concept_detail_close = QPushButton("收起")
+        self._concept_detail_close.setCursor(Qt.PointingHandCursor)
+        self._concept_detail_close.setFixedHeight(fs(20))
+        self._concept_detail_close.setStyleSheet(
+            f"QPushButton{{background:transparent;color:{self._pal()['text_muted']};"
+            f"border:none;font-size:{fs(13)}px;}}"
+            f"QPushButton:hover{{color:{self._pal()['text']};}}")
+        self._concept_detail_close.clicked.connect(self.collapse_concept_detail)
+        dh.addWidget(self._concept_detail_close)
+        dv.addLayout(dh)
+        self._concept_detail_scroll = QScrollArea()
+        self._concept_detail_scroll.setWidgetResizable(True)
+        self._concept_detail_scroll.setFrameShape(QFrame.NoFrame)
+        self._concept_detail_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self._concept_detail_scroll.setStyleSheet(
+            "QScrollArea{background:transparent;border:none;}")
+        self._concept_detail_inner = QWidget()
+        self._concept_detail_rows = QVBoxLayout(self._concept_detail_inner)
+        self._concept_detail_rows.setContentsMargins(0, 0, 0, 0)
+        self._concept_detail_rows.setSpacing(2)
+        self._concept_detail_scroll.setWidget(self._concept_detail_inner)
+        dv.addWidget(self._concept_detail_scroll)
+        self._concept_detail_scroll.setFixedHeight(fs(20))
+        self._concept_detail_row_widgets = []
+
+    def _on_concept_row_clicked(self, kind, idx):
+        """点了 Top5 的某一行：展开它的成分股面板（再点同一行收起）。"""
+        names = self._concept_names.get(kind) or []
+        if idx < 0 or idx >= len(names):
+            return
+        name = str(names[idx] or "").strip()
+        if not name:
+            return
+        if self._concept_expanded == name:
+            self.collapse_concept_detail()
+            return
+        self._concept_expanded = name
+        self._concept_detail_res = None
+        self._concept_detail_title.setStyleSheet(
+            f"color:{self._pal()['text_muted']};font-size:{fs(13)}px;")
+        self._concept_detail_title.setText(f"{name} · 成分股")
+        self._clear_concept_detail_rows()
+        lbl = QLabel("正在获取成分股…")
+        lbl.setStyleSheet(f"color:{self._pal()['text_muted']};font-size:{fs(13)}px;")
+        self._concept_detail_rows.addWidget(lbl)
+        self._concept_detail_scroll.setFixedHeight(fs(30))
+        self._place_concept_detail(kind, idx)
+        self.conceptClicked.emit(name)
+
+    def _place_concept_detail(self, kind, idx):
+        """把成分股面板挪到被点的那一行正下方。"""
+        rows = self._concept_row_layouts.get(kind) or []
+        if idx < 0 or idx >= len(rows):
+            return
+        # 先把面板从布局里摘掉再算行下标：insertWidget 移动已有 widget 时，
+        # 下标会因“先移除后插入”而错一位（点第4行却展开到第5行下面 / 末尾留白）。
+        self._concept_lay.removeWidget(self._concept_detail)
+        i = self._concept_lay.indexOf(rows[idx])
+        if i < 0:
+            return
+        self._concept_lay.insertWidget(i + 1, self._concept_detail)
+        self._concept_detail.show()
+
+    def collapse_concept_detail(self):
+        self._concept_expanded = ""
+        self._concept_detail.hide()
+
+    def expanded_concept_name(self) -> str:
+        return self._concept_expanded
+
+    def _clear_concept_detail_rows(self):
+        lay = self._concept_detail_rows
+        while lay.count():
+            it = lay.takeAt(0)
+            w = it.widget()
+            if w is not None:
+                w.setParent(None)
+                w.deleteLater()
+        self._concept_detail_row_widgets = []
+
+    def show_concept_members(self, res):
+        """收到后台取回的成分股 → 渲染到展开面板（名字不匹配则忽略，防错位）。"""
+        res = res if isinstance(res, dict) else {}
+        name = str(res.get("name") or "")
+        if not name or name != self._concept_expanded:
+            return
+        self._concept_detail_res = res
+        self._clear_concept_detail_rows()
+        pal = self._pal()
+        muted = pal["text_muted"]
+        self._concept_detail_title.setStyleSheet(
+            f"color:{muted};font-size:{fs(13)}px;")
+        err = res.get("error")
+        if err:
+            self._concept_detail_title.setText(f"{name} · 成分股")
+            lbl = QLabel(f"获取失败：{err}")
+            lbl.setWordWrap(True)
+            lbl.setStyleSheet(f"color:{muted};font-size:{fs(13)}px;")
+            self._concept_detail_rows.addWidget(lbl)
+            self._concept_detail_scroll.setFixedHeight(fs(46))
+            return
+        rows = res.get("rows") or []
+        total = int(res.get("total") or len(rows))
+        self._concept_detail_title.setText(f"{name} · 成分 {total} 只")
+        if not rows:
+            lbl = QLabel("该板块没有成分股数据")
+            lbl.setStyleSheet(f"color:{muted};font-size:{fs(13)}px;")
+            self._concept_detail_rows.addWidget(lbl)
+            self._concept_detail_scroll.setFixedHeight(fs(30))
+            return
+        for r in rows:
+            w = _ConceptMemberRow()
+            code = str(r.get("code") or "")
+            nm_text = str(r.get("name") or code or "")
+            w.setToolTip("左键看 K 线；右键加入自选")
+            hl = QHBoxLayout(w)
+            hl.setContentsMargins(0, 0, 0, 0)
+            hl.setSpacing(6)
+            nm = _ShrinkLabel(nm_text)
+            nm.setStyleSheet(f"color:{pal['text']};font-size:{fs(13)}px;")
+            cd = QLabel(code)
+            cd.setStyleSheet(f"color:{muted};font-size:{fs(12)}px;")
+            ptxt, pkey = format_pct(r.get("pct"))
+            gl = QLabel(ptxt)
+            gl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            gl.setStyleSheet(f"color:{self._color(pkey)};font-size:{fs(13)}px;")
+            for _lb in (nm, cd, gl):
+                _lb.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+            hl.addWidget(nm, 1)
+            hl.addWidget(cd)
+            hl.addWidget(gl)
+            w.clicked.connect(lambda c=code, n=nm_text: self.conceptStockClicked.emit(c, n))
+            w.menu_requested.connect(
+                lambda pos, c=code, n=nm_text: self.conceptStockMenuRequested.emit(c, n, pos))
+            self._concept_detail_rows.addWidget(w)
+            self._concept_detail_row_widgets.append(w)
+        n = min(len(rows), 8)
+        self._concept_detail_scroll.setFixedHeight(max(fs(22), n * fs(21) + 4))
 
     def _build_engine(self):
         """复用 EmotionPanel 作图表引擎，把 score/limit 图与控制行嵌进分区。"""
@@ -544,7 +742,7 @@ class OverviewCard(QWidget):
         for lbl, text in getattr(self, "_header_labels", ()):
             self._paint_header(lbl, text)
         for rk, _nl, _gl in self._up_rows + self._down_rows:
-            rk.setStyleSheet(f"color:{muted};font-size:{fs(12)}px;")
+            rk.setStyleSheet(f"color:{muted};font-size:{fs(13)}px;")
         # 两个月份选择框样式保持一致（贪恐用引擎自带那个、涨跌停是自建那个）
         combo_qss = (
             f"QComboBox {{ background: {pal['surface_raised']}; color: {pal['text']};"
@@ -700,8 +898,8 @@ class OverviewCard(QWidget):
         self._ratio.set_counts(up, down)
 
         concept = data.get("concept") or {}
-        self._fill_concept(self._up_rows, concept.get("up") or [])
-        self._fill_concept(self._down_rows, concept.get("down") or [])
+        self._fill_concept(self._up_rows, concept.get("up") or [], "up")
+        self._fill_concept(self._down_rows, concept.get("down") or [], "down")
         self._apply_static_styles()
         if self._engine is not None:
             self._engine.refresh()
@@ -709,18 +907,20 @@ class OverviewCard(QWidget):
         self._compact = None            # 文字变了（分数位数不同），重新判定一次
         self._update_compact()
 
-    def _fill_concept(self, rows, items):
+    def _fill_concept(self, rows, items, kind=None):
+        if kind is not None:
+            self._concept_names[kind] = [str(it[0]) for it in items] if items else []
         fg_color = self._pal()["text"]
         for i, (rk, nl, gl) in enumerate(rows):
             if i < len(items):
                 name, pct = items[i]
                 ptxt, pkey = format_pct(pct)
                 nl.setText(str(name))
-                nl.setStyleSheet(f"color:{fg_color};font-size:{fs(13)}px;")
+                nl.setStyleSheet(f"color:{fg_color};font-size:{fs(14)}px;")
                 gl.setText(ptxt)
                 # 与四大指数的数字同字号、同字重（12px 加粗在缩放后容易发虚）
                 gl.setStyleSheet(
-                    f"color:{self._color(pkey)};font-size:{fs(13)}px;")
+                    f"color:{self._color(pkey)};font-size:{fs(14)}px;")
             else:
                 nl.setText("")
                 gl.setText("")
@@ -745,3 +945,5 @@ class OverviewCard(QWidget):
         if self._engine is not None:
             self._engine.apply_theme(is_dark)
         self.refresh(self._last_data)
+        if self._concept_expanded and self._concept_detail_res:
+            self.show_concept_members(self._concept_detail_res)
