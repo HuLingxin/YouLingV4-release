@@ -458,15 +458,20 @@ class OverviewCard(QWidget):
             nl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
             nl.setCursor(Qt.PointingHandCursor)
             nl.setToolTip("点击查看该概念的成分股")
+            # 固定名称列宽：百分比排成一列（上下对齐），又不随分割条左右移动
+            nl.setFixedWidth(fs(120))
             gl = _ClickLabel("")
             gl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            gl.setFixedWidth(fs(56))
             gl.setCursor(Qt.PointingHandCursor)
             gl.setToolTip("点击查看该概念的成分股")
             nl.clicked.connect(lambda k=kind, idx=i: self._on_concept_row_clicked(k, idx))
             gl.clicked.connect(lambda k=kind, idx=i: self._on_concept_row_clicked(k, idx))
             row.addWidget(rk)
-            row.addWidget(nl, 1)
+            # 目的：百分比紧跟概念名，不再被拉伸到分割条边；拉宽左栏时数字不往右跑
+            row.addWidget(nl)
             row.addWidget(gl)
+            row.addStretch(1)
             lay.addLayout(row)
             self._concept_row_layouts[kind].append(row)
             rows.append((rk, nl, gl))
@@ -874,10 +879,13 @@ class OverviewCard(QWidget):
             if up is None or down is None:
                 self._idx_breadth_lbls[i].setText("")
             else:
+                # 固定列宽的小表格：让 4 行的 / 上下对齐（数字位数不同也不歪）
                 self._idx_breadth_lbls[i].setText(
-                    f'<span style="color:{pal["danger"]}">{int(up)}</span>'
-                    f'<span style="color:{muted}">/</span>'
-                    f'<span style="color:{pal["success"]}">{int(down)}</span>')
+                    f'<table cellspacing="0" cellpadding="0" border="0"><tr>'
+                    f'<td align="right" width="28"><span style="color:{pal["danger"]}">{int(up)}</span></td>'
+                    f'<td align="center" width="8"><span style="color:{muted}">/</span></td>'
+                    f'<td align="left" width="28"><span style="color:{pal["success"]}">{int(down)}</span></td>'
+                    f'</tr></table>')
             # 家数与上面几个数字同字号、同字重，只是颜色区分涨跌
             self._idx_breadth_lbls[i].setStyleSheet(f"font-size:{fs(13)}px;")
 

@@ -66,6 +66,7 @@ engine/emotion/service.py
 engine/emotion/store.py
 engine/fear_greed.py
 engine/feature_extractor.py
+engine/health_check.py
 engine/history_archive.py
 engine/holiday_verify.py
 engine/housekeeping.py
@@ -77,6 +78,7 @@ engine/kline_chart_data.py
 engine/market_session.py
 engine/minute_downloader.py
 engine/minute_ledger.py
+engine/minute_process_worker.py
 engine/minute_sync.py
 engine/minute_worker.py
 engine/push_chart.py

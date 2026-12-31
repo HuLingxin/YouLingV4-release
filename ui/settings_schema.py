@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any, Optional, Tuple
 
 # 设置对话框的 5 组（与 P0 的分组合并保持一致）
-GROUPS = ("数据源", "选股与策略", "显示", "推送", "启动与更新")
+GROUPS = ("数据源", "选股与策略", "显示", "推送", "启动与更新", "通用")
 
 
 @dataclass(frozen=True)
@@ -58,6 +58,14 @@ FIELDS: Tuple[SettingField, ...] = (
     # 启动与更新
     _F("startup/minimized", "最小化启动", "bool", False,
        desc="开机/程序启动后直接最小化到托盘", group="启动与更新"),
+    _F("refresh/index_minutes", "四大指数刷新间隔", "choice", "10",
+       choices=("5", "10", "30", "60"), desc="盘中多久拉一次四大指数与涨跌家数", group="通用"),
+    _F("refresh/concept_minutes", "Top5概念刷新间隔", "choice", "2",
+       choices=("1", "2", "5", "10"), desc="盘中多久生成一次概念快照", group="通用"),
+    _F("refresh/emotion_minutes", "贪恐指数检查间隔", "choice", "2",
+       choices=("2", "5", "15"), desc="贪恐指数定时检查节拍（固定计算时点不变）", group="通用"),
+    _F("refresh/detect_minutes", "数据源状态灯检测间隔", "choice", "60",
+       choices=("15", "30", "60", "120"), desc="多久检查一次数据源连接状态", group="通用"),
 )
 
 BY_KEY = {f.key: f for f in FIELDS}

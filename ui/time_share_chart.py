@@ -121,6 +121,15 @@ class TimeShareChart(QWidget):
         self._plot_vol.getAxis("left").setTextPen(pg.mkPen(pal["axis"]))
         self._time_axis.setTextPen(pg.mkPen(pal["axis"]))
         self._hint.setStyleSheet(f"color: {pal['axis']}; font-size: {fs(14)}px; padding: 3px;")
+        try:
+            _xc = ("#e3b341" if self._is_dark else "#8a4b00")
+            _xpen = pg.mkPen(_xc, width=1, style=Qt.DashLine)
+            self._cross_vline.setPen(_xpen)
+            self._cross_hline.setPen(_xpen)
+            self._cross_left_label.setColor(_xc)
+            self._cross_right_label.setColor(_xc)
+        except Exception:
+            pass
         if getattr(self, "_has_data", False):
             self._reload()
 
@@ -233,8 +242,54 @@ class TimeShareChart(QWidget):
         # 刻度统一为 1/2/5x10^k 整档等距（0% 必在正中间），正负对称；
         # 实际最高/最低价包含在半幅内由曲线端点体现，不再塞入非整小数刻度。
         ticks, top = self._nice_axis_ticks(half)
-        pad = max(top * 0.1, 0.3) if top > 0.0 else 0.3
-        y_half = top + pad
+        # 涨跌停票：整档取整会把 10% 票顶到 15%、20% 票顶到 25%，多出一截空白。
+        # 只有当日最高/最低价真的打到涨跌停价时，才把最顶刻度收回到该股涨跌幅限制；
+        # 普通票/未触板完全沿用原逻辑。用现有 domain.limit_price 判板/算价。
+        hit_limit = False
+        try:
+            from domain.limit_price import get_limit_pct, limit_price as _limit_price
+            lim = float(get_limit_pct(self._code, self._name or "")) * 100.0
+            if lim > 0 and base_close > 0 and top > lim:
+                up_lim = _limit_price(base_close, lim / 100.0)
+                dn_lim = _limit_price(base_close, -lim / 100.0)
+                _hi = float(day_high or 0.0)
+                _lo = float(day_low or 0.0)
+                hit_limit = ((up_lim and _hi >= up_lim - 1e-6) or
+                             (dn_lim and _lo and _lo <= dn_lim + 1e-6))
+                if not hit_limit:
+                    # 极端时 high/low 百分比也能判到（价格口径的小数误差）
+                    hit_limit = (high >= lim - 0.05 or low <= -lim + 0.05)
+            # 只有最高/最低价贴近涨跌停（不超过上限 1 个百分点）才算触板；
+            # 换算尺度异常/数据异常导致远超限制时不把刻度错误压到 limit。
+            if hit_limit:
+                hit_limit = ((high >= lim - 0.05 and high <= lim + 1.0) or
+                             (low <= -lim + 0.05 and low >= -lim - 1.0))
+            if hit_limit:
+                _step = (ticks[1] - ticks[0]) if len(ticks) > 1 else 0.0
+                if _step <= 0 or abs(lim / _step - round(lim / _step)) > 1e-6:
+                    _step = lim / 5.0
+                    _n = 5
+                else:
+                    _n = int(round(lim / _step))
+                top = lim
+                ticks = [i * _step for i in range(-_n, _n + 1)]
+        except Exception:
+            hit_limit = False
+        if hit_limit:
+            # 涨停/跌停上方仍要留空白：按真实绘图像素，留至少“字高 + 一点余量”，
+            # 保证鼠标在涨停价时十字线的百分比/价格标签完整显示、不被顶部裁掉。
+            try:
+                _ph = float(self._plot_price.getViewBox().height())
+                if _ph < 50.0:
+                    raise ValueError("plot not laid out yet")
+                _need_px = max(18.0, float(fs(13)) + 8.0)
+                # 试 25% 上沿留白：10% 涨停 → 顶部约 12.5%（无 15 刻度），给标签足够空间
+                pad = max(top * 0.25, 0.5, (2.0 * top) * _need_px / _ph)
+            except Exception:
+                pad = max(top * 0.25, 0.5)
+        else:
+            pad = max(top * 0.1, 0.3) if top > 0.0 else 0.3
+        y_half = max(top, half) + pad
         self._plot_price.getAxis("left").setTicks(
             [[(v, self._format_pct_tick(v)) for v in ticks], []])
         self._price_axis.setTicks(
@@ -481,13 +536,16 @@ class TimeShareChart(QWidget):
         self._plot_vol.hide()
 
     def _add_crosshair_items(self):
-        pen = pg.mkPen(self._palette()["axis"], width=1, style=Qt.DashLine)
+        # 鼠标十字线及其左右动态标签用金色/橙色（沿用均价线同系色）；不动 Y 轴刻度文字颜色
+        _xc = ("#e3b341" if self._is_dark else "#8a4b00")
+        pen = pg.mkPen(_xc, width=1, style=Qt.DashLine)
         self._cross_vline = pg.InfiniteLine(angle=90, movable=False, pen=pen)
         self._cross_hline = pg.InfiniteLine(angle=0, movable=False, pen=pen)
-        self._cross_left_label = pg.TextItem("", color=self._palette()["axis"],
-                                             anchor=(0, 0.5), ensureInBounds=True)
-        self._cross_right_label = pg.TextItem("", color=self._palette()["axis"],
-                                              anchor=(1, 0.5), ensureInBounds=True)
+        # 锚点在文字底部 → 文字放在横线上方，不再压在线上
+        self._cross_left_label = pg.TextItem("", color=_xc,
+                                             anchor=(0, 1), ensureInBounds=True)
+        self._cross_right_label = pg.TextItem("", color=_xc,
+                                              anchor=(1, 1), ensureInBounds=True)
         for item in (self._cross_vline, self._cross_hline,
                      self._cross_left_label, self._cross_right_label):
             self._plot_price.addItem(item)
@@ -527,9 +585,15 @@ class TimeShareChart(QWidget):
         self._cross_vline.setPos(x)
         self._cross_hline.setPos(y)
         self._cross_left_label.setText(f"{y:.2f}%")
-        self._cross_left_label.setPos(xmin, y)
+        # 放在横线上方：留 ~4px 的间隙（按当前视口高度换算成数据坐标）
+        try:
+            _gap = max(0.0, (ymax - ymin) * 4.0 /
+                       max(1.0, float(self._plot_price.getViewBox().height())))
+        except Exception:
+            _gap = 0.0
+        self._cross_left_label.setPos(xmin, y + _gap)
         self._cross_right_label.setText(f"{price:.2f}")
-        self._cross_right_label.setPos(xmax, y)
+        self._cross_right_label.setPos(xmax, y + _gap)
         for item in (self._cross_vline, self._cross_hline,
                      self._cross_left_label, self._cross_right_label):
             item.show()

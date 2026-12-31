@@ -7,7 +7,8 @@ ui.main_window 仍再导出 SettingsDialog，既有调用点与测试无需改�
 """
 import json
 
-from PyQt5.QtCore import Qt, QSize, pyqtSignal
+from PyQt5.QtCore import Qt, QSize, QRect, pyqtSignal
+from PyQt5.QtGui import QColor, QPainter
 from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
@@ -162,6 +163,40 @@ class _HintBadge(QPushButton):
             QMessageBox.information(self.window(), "设置说明", self._hint_text)
 
 
+class _SwitchCheckBox(QCheckBox):
+    """轻量布尔开关：36x20 轨道+圆点，仍具备 QCheckBox 的 isChecked/setChecked/信号。"""
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setMinimumHeight(scaled_size(24))
+        self.setCursor(Qt.PointingHandCursor)
+        self.setStyleSheet("QCheckBox::indicator { width: 0px; height: 0px; }")
+
+    def paintEvent(self, event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        pal = self.palette()
+        try:
+            _tp = self.window()._tokens_now()
+            _on, _off = QColor(_tp["primary"]), QColor(_tp["border_strong"])
+            _knob, _text = QColor(_tp["surface"]), QColor(_tp["text"])
+        except Exception:
+            _on, _off = pal.highlight().color(), pal.mid().color()
+            _knob, _text = pal.base().color(), pal.windowText().color()
+        tw, th = scaled_size(36), scaled_size(20)
+        y = (self.height() - th) // 2
+        track = QRect(0, y, tw, th)
+        p.setPen(Qt.NoPen)
+        p.setBrush(_on if self.isChecked() else _off)
+        p.drawRoundedRect(track, th // 2, th // 2)
+        d = th - 4
+        x = tw - d - 2 if self.isChecked() else 2
+        p.setBrush(_knob)
+        p.drawEllipse(QRect(x, y + 2, d, d))
+        p.setPen(_text)
+        p.drawText(QRect(tw + 8, 0, max(0, self.width() - tw - 8), self.height()),
+                   Qt.AlignVCenter | Qt.AlignLeft, self.text())
+
+
 class SettingsDialog(QDialog):
     """分类设置弹窗 — QTabWidget 六大标签页。"""
 
@@ -251,6 +286,32 @@ class SettingsDialog(QDialog):
     def _on_settings_nav_changed(self, idx):
         if idx is not None and idx >= 0:
             self._stack.setCurrentIndex(idx)
+            self._fill_sub_nav(idx)
+
+    def _fill_sub_nav(self, cat_idx):
+        """一级分类切换 → 中间二级导航跟着换；默认选第一项。"""
+        titles = getattr(self, "_sub_titles", [])
+        if cat_idx < 0 or cat_idx >= len(titles):
+            return
+        self._sub_nav.blockSignals(True)
+        self._sub_nav.clear()
+        for title in titles[cat_idx]:
+            self._sub_nav.addItem(QListWidgetItem(title))
+        self._sub_nav.blockSignals(False)
+        if self._sub_nav.count():
+            self._sub_nav.setCurrentRow(0)
+            self._on_settings_subnav_changed(0)
+
+    def _on_settings_subnav_changed(self, row):
+        if row is None or row < 0:
+            return
+        stacks = getattr(self, "_sub_stacks", [])
+        idx = self._stack.currentIndex()
+        if idx < 0 or idx >= len(stacks):
+            return
+        ss = stacks[idx]
+        if row < ss.count():
+            ss.setCurrentIndex(row)
 
     def _add_page_header(self, page, title):
         """页首：一句话说明 + 本地状态徽章（只读本机状态，不联网）。"""
@@ -342,6 +403,10 @@ class SettingsDialog(QDialog):
         "显示根数": "K 线图一次显示多少根：数字、「全部」或留空 = 默认。",
         "启动方式": "开机自启动后：最小化到托盘，或直接显示主窗口。",
         "更新令牌": "只读的 GitHub 更新令牌，用来检查公开仓最新版本；可留空。",
+        "四大指数刷新间隔": "仅盘中：多久拉一次四大指数报价与涨跌家数；默认 10 分钟。",
+        "Top5概念刷新间隔": "仅盘中：多久生成一次 Top5 概念快照；默认 2 分钟。",
+        "贪恐指数检查间隔": "只改检查节拍；10:30 / 11:30 / 13:30 / 14:30 固定计算时点不变。",
+        "数据源状态灯检测间隔": "多久检查一次数据源连接状态；默认 60 分钟。",
     }
 
     def _hint_label(self, text, hint=None):
@@ -349,6 +414,7 @@ class SettingsDialog(QDialog):
         key = str(text).strip().rstrip(":：")
         h = hint if hint is not None else self._ROW_HINTS.get(key, "")
         box = QWidget()
+        box.setMinimumWidth(scaled_size(170))   # 统一标签列宽，让右侧控件左边缘对齐
         hb = QHBoxLayout(box)
         hb.setContentsMargins(0, 0, 0, 0)
         hb.setSpacing(scaled_size(theme_tokens.SPACE["xs"]))
@@ -431,8 +497,21 @@ class SettingsDialog(QDialog):
             f"border-left: 3px solid {_ntp['primary']}; font-weight: bold; }}"
         )
         nav_body.addWidget(self._nav_list)
+        self._sub_nav = QListWidget()
+        self._sub_nav.setObjectName("settingsSubNavList")
+        self._sub_nav.setFixedWidth(scaled_size(190))
+        self._sub_nav.setFocusPolicy(Qt.NoFocus)
+        self._sub_nav.currentRowChanged.connect(self._on_settings_subnav_changed)
+        self._sub_nav.setStyleSheet(
+            f"QListWidget {{ background: transparent; border: none; font-size: {fs(14)}px; outline: 0; }}"
+            f"QListWidget::item {{ padding: 6px 10px; border-radius: 6px; color: {_ntp['text']}; }}"
+            f"QListWidget::item:hover {{ background: {_ntp['hover']}; }}"
+            f"QListWidget::item:selected {{ background: {_ntp['surface_raised']}; color: {_ntp['text']}; }}"
+        )
+        nav_body.addWidget(self._sub_nav)
         self._stack = QStackedWidget()
         nav_body.addWidget(self._stack, 1)
+        self._sub_defs = {}
         main_lay.addLayout(nav_body, 1)
         self._tabs = _TabsCompat(self)
 
@@ -656,7 +735,7 @@ class SettingsDialog(QDialog):
         t_kline.addWidget(self._look_group)
 
         self._ma_group = self._new_group("均线")
-        self._chk_ma = QCheckBox("显示均线 (MA)")
+        self._chk_ma = _SwitchCheckBox("显示均线 (MA)")
         self._chk_ma.setChecked(True)
         self._ma_group.layout().addWidget(self._chk_ma)
 
@@ -683,7 +762,7 @@ class SettingsDialog(QDialog):
         adj_form.addRow(self._hint_label("复权模式:"), self._adj_combo)
         self._kline_show_group.layout().addLayout(adj_form)
 
-        self._chk_mp = QCheckBox("显示中点连线 (MP)")
+        self._chk_mp = _SwitchCheckBox("显示中点连线 (MP)")
         self._chk_mp.setChecked(True)
         self._kline_show_group.layout().addWidget(self._chk_mp)
 
@@ -747,7 +826,7 @@ class SettingsDialog(QDialog):
         t_push.addWidget(self._channel_group)
 
         self._push_img_group = self._new_group("K线图附件")
-        self._chk_push_image = QCheckBox("推送附带近20日K线图（需 PushPlus 会员）")
+        self._chk_push_image = _SwitchCheckBox("推送附带近20日K线图（需 PushPlus 会员）")
         self._chk_push_image.setChecked(True)
         self._push_img_group.layout().addWidget(self._chk_push_image)
 
@@ -777,7 +856,7 @@ class SettingsDialog(QDialog):
         # 启动（从原「数据源与性能」页搬来）：开机自启动 + 自启动时的窗口方式（互斥）
         self._startup_group = self._new_group("启动")
         startup_form = self._form()
-        self._autostart_check = QCheckBox("开机自启动")
+        self._autostart_check = _SwitchCheckBox("开机自启动")
         self._autostart_check.setToolTip(
             "登录 Windows 后自动打开本软件。写入当前用户的启动项，不需要管理员权限；"
             "取消勾选即移除该项。")
@@ -873,6 +952,7 @@ class SettingsDialog(QDialog):
         btn_row.addWidget(self._dirty_label)
         btn_row.addStretch()
         btn_ok = QPushButton("保存")
+        self._save_btn = btn_ok
         btn_ok.setMinimumSize(scaled_size(theme_tokens.SIZE["btn_min_w"]), scaled_size(theme_tokens.SIZE["btn_h"]))
         btn_ok.setStyleSheet(self._dialog_btn_qss(primary=True))
         btn_ok.clicked.connect(self._on_accept)
@@ -911,27 +991,135 @@ class SettingsDialog(QDialog):
             self._update_prog.setMaximum(0)
 
     def _rebuild_settings_pages(self):
-        """按任务方向把 13 个功能组重新组织为 6 页（通用/数据与网络/选股/外观与图表/通知/更新）。"""
-        pages = [
-            ("通用", [self._startup_group, self._conn_group, self._ds_key_group,
-                      self._perf_group, self._net_group, self._look_group,
-                      self._ma_group, self._kline_show_group]),
-            ("选股", [self._board_group, self._param_group]),
-            ("通知", [self._channel_group, self._push_img_group]),
-            ("更新", [self._update_group]),
-        ]
-        built = []
-        for title, groups in pages:
+        """按新三栏结构建二级页面：左 4 分类 → 中间二级项 → 右侧各自独立的真实页面。"""
+        # 刷新设置（新增）：仅影响计时器节拍，不改固定计算时点
+        try:
+            from ui.settings_schema import get_setting
+            from ui.settings_schema import BY_KEY as _BY_KEY
+            self._refresh_group = self._new_group("刷新设置")
+            _rf = self._form()
+            self._refresh_combos = {}
+            for _key, _label in (
+                ("refresh/index_minutes", "四大指数刷新间隔:"),
+                ("refresh/concept_minutes", "Top5概念刷新间隔:"),
+                ("refresh/emotion_minutes", "贪恐指数检查间隔:"),
+                ("refresh/detect_minutes", "数据源状态灯检测间隔:"),
+            ):
+                _cb = QComboBox()
+                _cb.addItems(_BY_KEY[_key].choices)
+                _cb.setCurrentText(str(get_setting(self._s, _key)))
+                _rf.addRow(self._hint_label(_label), _cb)
+                self._refresh_combos[_key] = _cb
+            self._refresh_group.layout().addLayout(_rf)
+        except Exception:
+            self._refresh_group = None
+            self._refresh_combos = {}
+
+        def _mk_scroll(title, desc, groups=None, extra=None):
             page = QWidget()
             lay = self._page_layout(page)
-            for grp in groups:
-                if grp is not getattr(self, "_ds_key_group", None):   # 该组已有带 ? 的标题行
-                    _sec = QLabel(getattr(grp, "_title", "") or "")
-                    _sec.setStyleSheet(f"font-size:{fs(14)}px; font-weight:bold; color:{self._tokens_now()['text']}; margin-top:6px;")
-                    lay.addWidget(_sec)
+            ttl = QLabel(title)
+            ttl.setStyleSheet(f"font-size:{fs(18)}px; font-weight:bold; color:{self._tokens_now()['text']};")
+            lay.addWidget(ttl)
+            dd = QLabel(desc)
+            dd.setWordWrap(True)
+            dd.setStyleSheet(f"color:{self._tokens_now()['text_muted']}; font-size:{fs(13)}px;")
+            lay.addWidget(dd)
+            _gl = [g for g in (groups or []) if g is not None]
+            for _i, grp in enumerate(_gl):
+                if _i:
+                    _sep = QFrame()
+                    _sep.setFrameShape(QFrame.HLine)
+                    _sep.setFixedHeight(1)
+                    _sep.setStyleSheet(f"background:{self._tokens_now()['border']}; border:none;")
+                    lay.addWidget(_sep)
                 lay.addWidget(grp)
+            if extra is not None:
+                extra(lay)
             lay.addStretch(1)
-            built.append((page, title))
+            sa = QScrollArea()
+            sa.setWidgetResizable(True)
+            sa.setFrameShape(QFrame.NoFrame)
+            sa.setWidget(page)
+            sa.setStyleSheet("QScrollArea { background: transparent; border: none; }")
+            return sa
+
+        common_subs = [
+            ("启动与运行", "开机启动、启动方式与下载/维护的并发档位。", [self._startup_group, self._perf_group]),
+            ("行情数据", "通达信日线数据目录、数据引擎与连接测试。", [self._conn_group]),
+            ("数据接口", "同花顺 Fuyao 数据接口 Key 的管理。", [self._ds_key_group]),
+            ("网络连接", "程序联网走哪条出口，及代理地址。", [self._net_group]),
+            ("外观显示", "界面字体缩放与深浅色主题。", [self._look_group]),
+            ("图表配置", "均线、复权方式与 K 线图显示选项。", [self._ma_group, self._kline_show_group]),
+            ("刷新设置", "仅盘中生效；贪恐固定计算时点不受影响。", [self._refresh_group]),
+        ]
+        stock_subs = [
+            ("板块范围", "扫描时纳入哪些板块。", [self._board_group]),
+            ("策略参数", "各策略自己的参数。", [self._param_group]),
+        ]
+
+        def _upd_version(lay):
+            f = self._form()
+            f.addRow(self._hint_label("当前版本:"), self._update_current_lbl)
+            f.addRow(self._hint_label("最新版本:"), self._update_latest_lbl)
+            lay.addLayout(f)
+
+        def _upd_online(lay):
+            f = self._form()
+            f.addRow(self._hint_label("更新令牌:"), self._update_token_edit)
+            lay.addLayout(f)
+            lay.addWidget(self._update_btn)
+
+        def _upd_local(lay):
+            tip = QLabel("把新版 zip 原样放进程序目录的 updates 文件夹，再点下面的按钮安装；"
+                         "market_data、logs、设置与 venv 都会保留。")
+            tip.setWordWrap(True)
+            tip.setStyleSheet(f"color:{self._tokens_now()['text_muted']}; font-size:{fs(12)}px;")
+            lay.addWidget(tip)
+            lay.addWidget(self._update_local_btn)
+
+        update_subs = [
+            ("版本信息", "当前程序版本与已检查到的最新版本。", None, _upd_version),
+            ("在线更新", "通过 GitHub 公开仓检查并一键更新（需更新令牌）。", None, _upd_online),
+            ("本地更新", "离线安装已下载好的更新包。", None, _upd_local),
+        ]
+
+        cats = [("通用", common_subs), ("选股", stock_subs),
+                ("通知", [("推送渠道", "PushPlus Token、图片密钥与推送测试。", [self._channel_group]),
+                          ("推送内容", "推送里是否附带 K 线图附件。", [self._push_img_group])]),
+                ("更新", update_subs)]
+        self._sub_stacks = []
+        self._sub_titles = []
+        cat_pages = []
+        for cat, subs in cats:
+            cat_page = QWidget()
+            cl = QVBoxLayout(cat_page)
+            cl.setContentsMargins(0, 0, 0, 0)
+            cl.setSpacing(0)
+            ss = QStackedWidget()
+            titles = []
+            for _sub in subs:
+                if len(_sub) == 3:
+                    title, desc, groups = _sub
+                    extra = None
+                else:
+                    title, desc, groups, extra = _sub
+                ss.addWidget(_mk_scroll(title, desc, groups, extra))
+                titles.append(title)
+            cl.addWidget(ss, 1)
+            if cat == "更新":
+                # 进度 + 日志放更新分类底部（三个更新子页共用，固定在底部操作栏之上）
+                bottom = QWidget()
+                bl = QVBoxLayout(bottom)
+                bl.setContentsMargins(scaled_size(12), scaled_size(4), scaled_size(12), scaled_size(6))
+                bl.addWidget(self._update_prog)
+                bl.addWidget(self._update_log, 1)
+                cl.addWidget(bottom)
+            self._sub_stacks.append(ss)
+            self._sub_titles.append(titles)
+            cat_pages.append((cat_page, cat))
+
+        # 旧 4 页不再使用：先清空 _stack（此时组/更新控件已迁到新页面）
         self._page_badges = {}
         while self._stack.count():
             _old = self._stack.widget(0)
@@ -940,21 +1128,25 @@ class SettingsDialog(QDialog):
         self._nav_list.blockSignals(True)
         self._nav_list.clear()
         self._nav_list.blockSignals(False)
-        for page, title in built:
-            self._add_scroll_tab(page, title)
-        try:
-            self._nav_list.setCurrentRow(0)
-            self._stack.setCurrentIndex(0)
-            self._tabs.setCurrentIndex(0)
-        except Exception:
-            pass
+        self._stack.blockSignals(True)
+        for cat_page, cat in cat_pages:
+            self._stack.addWidget(cat_page)
+            it = QListWidgetItem(cat)
+            it.setSizeHint(QSize(0, scaled_size(40)))
+            self._nav_list.addItem(it)
+        self._stack.blockSignals(False)
+        self._stack.setCurrentIndex(0)
+        self._nav_list.blockSignals(True)
+        self._nav_list.setCurrentRow(0)
+        self._nav_list.blockSignals(False)
+        self._fill_sub_nav(0)
 
     def _style_settings_groups(self):
         """所有字段集分组统一按 token 描色/定字号（与数据维护页同一档）。"""
         tp = self._tokens_now()
         for group in getattr(self, "_groups", []):
             if getattr(group, "_flat", False):
-                from PyQt5.QtGui import QColor
+                from PyQt5.QtGui import QColor, QPainter, QPainter
                 group.set_border_color(QColor(0, 0, 0, 0))
                 group.set_background_color(None)
             else:
@@ -965,9 +1157,11 @@ class SettingsDialog(QDialog):
             group.set_content_font_size(fs(theme_tokens.FONT["base"]))
 
     def _restore_dialog_size(self):
-        width = self._s.value("settings_dialog_width", 640, type=int)
-        height = self._s.value("settings_dialog_height", 520, type=int)
-        self.resize(max(1, int(width or 640)), max(1, int(height or 520)))
+        width = self._s.value("settings_dialog_width", 1050, type=int)
+        height = self._s.value("settings_dialog_height", 720, type=int)
+        if int(width or 0) < 980 or int(height or 0) < 620:
+            width, height = 1050, 720     # 旧布局的小尺寸不再沿用
+        self.resize(max(1, int(width)), max(1, int(height)))
         self.setMinimumSize(scaled_size(theme_tokens.SIZE["dialog_min_w"]), scaled_size(theme_tokens.SIZE["dialog_min_h"]))
 
     def _save_dialog_size(self):
@@ -1030,7 +1224,7 @@ class SettingsDialog(QDialog):
     def _tab_index_of_group(self, group):
         for i in range(self._tabs.count()):
             sa = self._tabs.widget(i)
-            page = sa.widget() if hasattr(sa, "widget") else None
+            page = sa.widget() if hasattr(sa, "widget") else sa
             if page is not None and (page is group or page.isAncestorOf(group)):
                 return i
         return -1
@@ -1079,7 +1273,16 @@ class SettingsDialog(QDialog):
         if ti >= 0:
             self._tabs.setCurrentIndex(ti)
             try:
-                self._tabs.widget(ti).ensureWidgetVisible(chosen, 0, 24)
+                ss = self._sub_stacks[ti]
+                for si in range(ss.count()):
+                    _sa = ss.widget(si)
+                    _pg = _sa.widget() if hasattr(_sa, "widget") else _sa
+                    if _pg is not None and (_pg is chosen or _pg.isAncestorOf(chosen)):
+                        self._sub_nav.setCurrentRow(si)
+                        break
+                _sa = ss.currentWidget()
+                if _sa is not None and hasattr(_sa, "ensureWidgetVisible"):
+                    _sa.ensureWidgetVisible(chosen, 0, 24)
             except Exception:
                 pass
             try:
@@ -1109,6 +1312,8 @@ class SettingsDialog(QDialog):
         self._font_scale_spin.valueChanged.connect(change)
         self._token_table.itemChanged.connect(change)
         self._ds_key_table.itemChanged.connect(change)
+        for _cb in getattr(self, "_refresh_combos", {}).values():
+            _cb.currentIndexChanged.connect(change)
 
     def _on_dirty_changed(self, *_args):
         self._refresh_dirty_state()
@@ -1149,6 +1354,8 @@ class SettingsDialog(QDialog):
             "autostart": self._autostart_check.isChecked(),
             "boot_min": self._boot_min_check.isChecked(),
             "params": tuple(sorted(params.items())),
+            "refresh": tuple((k, w.currentText())
+                              for k, w in getattr(self, "_refresh_combos", {}).items()),
         }
 
     def _after_load_dirty_state(self):
@@ -1174,6 +1381,11 @@ class SettingsDialog(QDialog):
             label.setText(f"有 {n} 项未保存" if n else "")
         try:
             self.setWindowTitle("设置 *" if n else "设置")
+        except Exception:
+            pass
+        try:
+            if getattr(self, "_save_btn", None) is not None:
+                self._save_btn.setEnabled(bool(n))
         except Exception:
             pass
 
@@ -1423,6 +1635,68 @@ class SettingsDialog(QDialog):
 
 
     def _on_accept(self):
+        _backup = None
+        _ext = None
+        try:
+            _backup = {k: self._s.value(k) for k in self._s.allKeys()}
+            # 外部副作用大多无法随 ini 回滚：保存前记录网络/自启动/数据目录旧状态，
+            # 失败时尽量一并复原（目的：避免出现“设置已回滚但网络出口/自启已经变了”）
+            _ext = {
+                "autostart": bool(autostart.is_enabled()) if autostart.is_supported() else False,
+                "boot_min": bool(get_setting(self._s, "startup/minimized")),
+                "tdx_path": str(getattr(self._mw, "_tdx_path", "") or ""),
+            }
+        except Exception:
+            _backup = _backup if _backup is not None else None
+        try:
+            self._on_accept_impl()
+        except Exception as exc:
+            if _backup is not None:
+                try:
+                    self._s.clear()
+                    for _k, _v in _backup.items():
+                        self._s.setValue(_k, _v)
+                    self._s.sync()
+                except Exception:
+                    pass
+            if _ext is not None:
+                # 已 apply 的副作用按旧值再 apply 回去（best-effort）
+                try:
+                    apply_network_config(settings=self._s)
+                except Exception:
+                    pass
+                try:
+                    if autostart.is_supported():
+                        autostart.sync(ROOT_DIR, bool(_ext.get("autostart")),
+                                       minimized=bool(_ext.get("boot_min")))
+                except Exception:
+                    pass
+                try:
+                    if _ext.get("tdx_path") and getattr(self._mw, "_tdx_path", "") != _ext["tdx_path"]:
+                        self._mw._tdx_path = _ext["tdx_path"]
+                        self._mw._init_provider(_ext["tdx_path"])
+                except Exception:
+                    pass
+            try:
+                QMessageBox.warning(self, "保存失败", f"设置没有保存成功：{exc}\n已恢复原设置，已填写的内容仍然保留，请修正后重试。")
+            except Exception:
+                pass
+
+    def reject(self):
+        try:
+            if self.isVisible() and getattr(self, "_dirty_tracking", False):
+                cur = self._snapshot_state()
+                if cur != getattr(self, "_base_state", cur):
+                    ans = QMessageBox.question(
+                        self, "未保存的修改", "有未保存的修改，放弃并关闭？",
+                        QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                    if ans != QMessageBox.Yes:
+                        return
+        except Exception:
+            pass
+        super().reject()
+
+    def _on_accept_impl(self):
         s = self._s
         # 空数据目录会直接废掉本地数据（名称表为空、K线取不到）：沿用当前目录而不是写空
         typed_path = self._tdx_path_edit.text().strip()
@@ -1454,6 +1728,12 @@ class SettingsDialog(QDialog):
         s.setValue("font_scale", self._font_scale_spin.value())
         s.setValue("theme", self._theme_combo.currentText())
         self._save_update_settings()
+        try:
+            for _k, _cb in getattr(self, "_refresh_combos", {}).items():
+                self._s.setValue(_k, _cb.currentText())
+            self._mw._apply_refresh_intervals()
+        except Exception:
+            pass
 
         # 网络出口：写盘后立刻生效——下一次推送/更新/日历校准就走新出口，不必重启程序
         s.setValue(NET_MODE_KEY, self._net_mode_value())

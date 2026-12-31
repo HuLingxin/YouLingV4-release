@@ -653,6 +653,8 @@ class MainWindow(QMainWindow):
         "post_market": "盘后预筛选",
     }
     # ── 数据源灯自动检测节拍（睡眠时 QTimer 不 fire，天然不检测）──
+    # 「显示根数=全部」懒加载的硬上限：低配机不让内存无限涨（4800 根日线≈19 年，数组仅几MB）
+    _KLINE_LAZY_MAX_BARS = 4800
     _SRC_DETECT_TRADE_INTERVAL_S = 3600.0     # 交易时段（8~18 点）：每小时
     _SRC_DETECT_OFF_INTERVAL_S = 10800.0      # 其余时段：降频到每 3 小时
     _SRC_DETECT_MIN_GAP_S = 120.0             # 任意两次检测的最小间隔（合并唤醒补触发）
@@ -779,6 +781,7 @@ class MainWindow(QMainWindow):
         self._startup_maintenance_pending = True
         self._cleanup_stale_analysis_stage_dirs()
         self._init_housekeeping_timer()
+        self._init_health_check()
 
         self._log(APP_NAME + " " + APP_VERSION + " 就绪  |  "
                   "数据: " + type(self.provider).__name__ + "  |  "
@@ -1794,7 +1797,7 @@ class MainWindow(QMainWindow):
             depth = int(s.value("task/minute_download/depth", 22) or 22)
             work = s.value("data_storage/work_dir", "")
             data_dir = work if os.path.isdir(work) else self._tdx_path
-            from engine.minute_worker import MinuteDownloadWorker
+            from engine.minute_process_worker import MinuteDownloadProcessWorker as MinuteDownloadWorker
             from engine.scheduler import minute_periods_setting
             from ui.data_dialog import _format_minute_finished
             periods = minute_periods_setting()
@@ -2003,7 +2006,7 @@ class MainWindow(QMainWindow):
             thread._task_name = name
             thread.finished.connect(self._on_task_finished, Qt.QueuedConnection)
             # 进度/日志信号 → 刷新心跳（看门狗据此判活，不误杀有活动任务）
-            for sig_name in ("sig_progress", "sig_log"):
+            for sig_name in ("sig_progress", "sig_log", "sig_heartbeat"):
                 sig = getattr(thread, sig_name, None)
                 if sig is not None:
                     sig.connect(self._on_task_heartbeat, Qt.QueuedConnection)
@@ -2734,8 +2737,7 @@ class MainWindow(QMainWindow):
         self._left_v_splitter.addWidget(self._build_left_panel())
         self._status_area = QTextEdit()
         self._status_area.setReadOnly(True)
-        self._status_area.setPlaceholderText("系统状态...")
-        self._left_v_splitter.addWidget(self._status_area)
+        self._status_area.setVisible(False)   # 旧的 策略/数据源/数据日期 文本框已删除（不再占位）
         self._left_v_splitter.setStretchFactor(0, 3)
         self._left_v_splitter.setStretchFactor(1, 1)
 
@@ -2800,9 +2802,10 @@ class MainWindow(QMainWindow):
         self._right_v_splitter.splitterMoved.connect(self._on_right_v_moved)
         self._main_h_splitter.splitterMoved.connect(self._on_main_h_splitter_moved)
 
-        self._status = QStatusBar()
-        self.setStatusBar(self._status)
-        self._status.showMessage("就绪")
+        # 删除最底部全宽状态行（曾显示「就绪 / 分析模式 — …」）：状态统一放左上「状态」框。
+        # 保留 _status 对象仅用于兼容既有 showMessage 调用；不安装到窗口，不占一行。
+        self._status = QStatusBar(self)
+        self._status.hide()
 
 
     # ── 左栏紧凑控件 QSS（构造期与换肤期共用）──
@@ -2930,11 +2933,9 @@ class MainWindow(QMainWindow):
             self._src_box = src_box
             sb.addWidget(dot)
             sb.addWidget(lbl)
-            flow.addWidget(src_box)
         self._src_detect_btn = QPushButton("检测")
         self._src_detect_btn.setFixedHeight(bh)
         self._src_detect_btn.clicked.connect(self._on_detect_check)
-        flow.addWidget(self._src_detect_btn)
         self._btn_data = QPushButton("数据")
         self._btn_data.setFixedHeight(bh)
         self._btn_data.clicked.connect(self._on_open_data)
@@ -3003,6 +3004,30 @@ class MainWindow(QMainWindow):
         gl.addWidget(self._scan_pg)
         tb.addWidget(grp)
         self._scan_grp = grp
+
+        # 左上「状态」框（金色边框，和上面的操作区一致）：Eltdx + 检测 + 体检入口。
+        # 目的：取消左下角状态条、不再跨到中间栏；状态只在左上这一块。
+        self._left_status_box = QFrame()
+        self._left_status_box.setObjectName("leftStatusBox")
+        _lsb = QHBoxLayout(self._left_status_box)
+        _lsb.setContentsMargins(6, 4, 6, 4)
+        _lsb.setSpacing(scaled_size(6))
+        # 一行摘要；数据源状态/检测入口并入点击后的完整状态清单，避免重复显示
+        self._left_health_btn = QPushButton("● 状态未检  ›")
+        self._left_health_btn.setFlat(True)
+        self._left_health_btn.setCursor(Qt.PointingHandCursor)
+        self._left_health_btn.setToolTip("点开最近一次体检报告")
+        self._left_health_btn.setStyleSheet(
+            "text-align:left; padding:6px 10px; border:none; font-size:13px; font-weight:bold;")
+        self._left_health_btn.clicked.connect(self._show_health_report)
+        _lsb.addWidget(self._left_health_btn, 1)
+        try:
+            self._left_status_box.setStyleSheet(
+                "QFrame#leftStatusBox { border: 1px solid %s; border-radius: 8px; background: transparent; }"
+                % self._tokens_now()["warn"])
+        except Exception:
+            pass
+        lay.insertWidget(0, self._left_status_box)   # 状态框单独放最上面（不和数据/设置共用外框）
 
         # ── 内容区：只保留总览（贪恐/涨跌停原位可展开图表），页签已移除 ──
         self._content_stack = QStackedWidget()
@@ -3157,6 +3182,8 @@ class MainWindow(QMainWindow):
         lay.setContentsMargins(0, 0, 0, 0)
         self._kline = KLineWidget()
         self._kline.sig_double_clicked.connect(self._on_kline_double_clicked)
+        self._kline.sig_need_more.connect(self._on_kline_need_more)
+        self._kline_more_worker = None
         lay.addWidget(self._kline)
         return w
 
@@ -3955,15 +3982,20 @@ class MainWindow(QMainWindow):
     def _show_kline(self, code, name, sig=None):
         """统一打开 K 线：后台加载，最新请求优先，避免 UI 线程读盘/联网卡顿。"""
         self._kline_seq += 1
+        self._kline_no_more = False     # 新股票：允许再次往前加载
+        self._kline_cap_logged = False
         adj = self._scanner_adj_mode()
         self._kline_pending = (self._kline_seq, code, name, sig, adj)
         self._kline.set_loading(code, name)
         self._start_next_kline_load()
 
     def _kline_max_bars(self):
-        """K 线加载根数：设置「显示根数=全部」时返回 0（读全量历史），否则 800。"""
-        raw = str(get_setting(self._settings, "kline_view_bars") or "").strip()
-        return 0 if raw == "全部" else 800
+        """K线一次加载根数：固定 800。
+
+        目的：设置「显示根数=全部」不再一次读全量历史；只加载最近 800 根，
+        用户往左翻到边界时再由 _on_kline_need_more 追加更早一批 800 根。
+        """
+        return 800
 
     def _start_next_kline_load(self):
         """串行加载最新待显示股票；旧请求完成后丢弃旧结果并加载最新项。"""
@@ -4023,6 +4055,91 @@ class MainWindow(QMainWindow):
                 self._request_kline_realtime(seq, code, name, sig, adj, df)
         self._start_next_kline_load()
 
+    def _on_kline_need_more(self):
+        """「显示根数=全部」滚到已加载数据最左：后台再取更早 800 根。
+
+        目的：保持每次只读/只驻留少量日线；不阻塞 UI、不跨股票串数据。
+        """
+        try:
+            w = getattr(self, "_kline", None)
+            if w is None or getattr(self, "_kline_more_worker", None) is not None:
+                return
+            if getattr(self, "_kline_no_more", False):
+                return       # 已到最早一根，拖动不再反复请求
+            if w._view_bars_setting() != 0.0:
+                return
+            if int(getattr(w, "_n", 0) or 0) >= self._KLINE_LAZY_MAX_BARS:
+                # 内存上限：停止继续加载并只提示一次；换股票会重置
+                self._kline_no_more = True
+                if not getattr(self, "_kline_cap_logged", False):
+                    self._kline_cap_logged = True
+                    try:
+                        self._log(f"[K线] 已加载到内存上限 {self._KLINE_LAZY_MAX_BARS} 根，停止继续加载；换一只股票或改显示根数可重新开始")
+                    except Exception:
+                        pass
+                return
+            code = str(getattr(w, "_code", "") or "")
+            name = str(getattr(w, "_name", "") or "")
+            old_n = int(getattr(w, "_n", 0) or 0)
+            if not code or old_n <= 0:
+                return
+            seq = int(getattr(self, "_kline_seq", 0))
+            from ui.kline_loader import KLineLoadWorker
+            worker = KLineLoadWorker(self.provider, seq, code, name, None,
+                                     self._scanner_adj_mode(), self,
+                                     max_bars=old_n + 800)
+            worker.sig_loaded.connect(self._on_kline_more_loaded)
+            worker.sig_load_error.connect(self._on_kline_more_error)
+            self._kline_more_worker = worker
+            worker.start()
+        except Exception as e:
+            try:
+                self._log(f"[K线] 加载更早数据失败: {e}")
+            except Exception:
+                pass
+            self._kline_more_worker = None
+
+    def _on_kline_more_error(self, *_args):
+        worker = self.sender()
+        if worker is self._kline_more_worker:
+            worker.deleteLater()
+            self._kline_more_worker = None
+
+    def _on_kline_more_loaded(self, seq, code, name, sig, df):
+        """更早 800 根返回：替换数据但平移 X 轴，用户正在看的那段视图不跳。"""
+        worker = self.sender()
+        w = getattr(self, "_kline", None)
+        if worker is not self._kline_more_worker:
+            return
+        if w is None or seq != self._kline_seq or code != getattr(w, "_code", ""):
+            worker.deleteLater()
+            self._kline_more_worker = None
+            return
+        old_n = int(getattr(w, "_n", 0) or 0)
+        new_n = len(df) if df is not None else 0
+        if new_n <= old_n:
+            self._kline_no_more = True
+        try:
+            if new_n > old_n:
+                old_x = list(w._plot_k.getViewBox().viewRange()[0])
+                # worker 仍挂在 _kline_more_worker 上：load_stock 内触发 rangeChanged 时
+                # 不会再次发 need_more，避免同一轮滚动连发多次请求。
+                w.load_stock(code, name, df, getattr(w, "_focus_date", ""),
+                             getattr(w, "_tag", ""), meta=getattr(w, "_last_meta", None),
+                             signal_date=getattr(w, "_signal_date", None))
+                added = new_n - old_n
+                w._plot_k.getViewBox().setXRange(old_x[0] + added, old_x[1] + added, padding=0)
+                w._rescale_vol_axis()
+        except Exception as e:
+            try:
+                self._log(f"[K线] 应用更早数据失败: {e}")
+            except Exception:
+                pass
+        finally:
+            if worker is self._kline_more_worker:
+                worker.deleteLater()
+                self._kline_more_worker = None
+
     def _request_kline_realtime(self, seq, code, name, sig, adj, df):
         """本地日线已先渲染后，后台补当日实时行情并增量刷新。"""
         worker = getattr(self, "_kline_rt_worker", None)
@@ -4041,6 +4158,9 @@ class MainWindow(QMainWindow):
         if seq == self._kline_seq:
             current = getattr(self._kline, "_df", None)
             try:
+                # 懒加载已把更早的批次并进当前数据(行数更多)时，不让旧实时结果把它覆盖回 800 根
+                if current is not None and df is not None and len(current) > len(df):
+                    return
                 if current is not None and df is not None and df.equals(current):
                     return
             except Exception:
@@ -5521,7 +5641,10 @@ class MainWindow(QMainWindow):
         self.sig_detect_finished.connect(self._finish_source_detect)
         self._detect_timer = QTimer(self)
         self._detect_timer.timeout.connect(self._on_auto_detect)
-        self._detect_timer.start(3600000)     # 每小时 tick，是否真检测由 _on_auto_detect 判
+        try:
+            self._detect_timer.start(int(get_setting(self._settings, "refresh/detect_minutes")) * 60000)
+        except Exception:
+            self._detect_timer.start(3600000)
         # 启动后自动检测一次：不用手点，灯也会亮（与启动自检等重活错开 2.5s）
         if not ("pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST")):
             QTimer.singleShot(2500, lambda: self._request_source_detect("startup"))
@@ -6633,8 +6756,12 @@ class MainWindow(QMainWindow):
         定时器本身收口在 ui/intraday_timer.py；本页**不降频**（downshift_after=0）：
         盘中每轮是否有活可干由 _emotion_intraday_tick 自己判，失败也按同一节奏重试。
         """
+        try:
+            _emo_ms = int(get_setting(self._settings, "refresh/emotion_minutes")) * 60000
+        except Exception:
+            _emo_ms = self._EMOTION_INTRADAY_MS
         self._emotion_refresher = IntradayRefresher(
-            self, self._EMOTION_INTRADAY_MS, self._emotion_intraday_tick,
+            self, _emo_ms, self._emotion_intraday_tick,
             downshift_after=0)
         self._emotion_refresher.start()
 
@@ -6658,7 +6785,10 @@ class MainWindow(QMainWindow):
         self._ov_concept_finalized_day = ""
         self._ov_concept_members_workers = {}
         timer = QTimer(self)
-        timer.setInterval(self._OVERVIEW_CONCEPT_MS)
+        try:
+            timer.setInterval(int(get_setting(self._settings, "refresh/concept_minutes")) * 60000)
+        except Exception:
+            timer.setInterval(self._OVERVIEW_CONCEPT_MS)
         timer.timeout.connect(self._overview_concept_tick)
         timer.start()
         self._overview_concept_timer = timer
@@ -6908,6 +7038,244 @@ class MainWindow(QMainWindow):
         if chosen == act:
             self._toggle_watch_stock(code, name)
 
+    # ── 健康体检：开机后 + 每交易日 09:20（只读，2 次/天）──────────────
+    def _init_health_check(self):
+        self._health_timer = QTimer(self)
+        self._health_timer.setSingleShot(True)
+        self._health_timer.timeout.connect(self._on_health_check_timer)
+        self._health_last_premarket = ""
+        QTimer.singleShot(8000, self._on_health_check_boot)
+
+    def _on_health_check_boot(self):
+        """开机/盘前二选一：09:20~15:00 启动直接算当日盘前体检，避免两份重复报告。"""
+        try:
+            from engine import health_check as hc
+            now = hc.now_cn()
+            today = now.strftime("%Y%m%d")
+            in_pre = (hc.is_trade_day(now) and (now.hour, now.minute) >= (9, 20)
+                      and now.hour < 15 and self._health_last_premarket != today)
+            if in_pre:
+                self._run_health_check("premarket")
+                self._health_last_premarket = today
+            else:
+                self._run_health_check("boot")
+            self._schedule_health_timer()
+        except Exception:
+            self._run_health_check("boot")
+            try:
+                self._schedule_health_timer()
+            except Exception:
+                pass
+
+    def _schedule_health_timer(self):
+        try:
+            from engine import health_check as hc
+            now = hc.now_cn()
+            nxt = hc.next_check_dt(now)
+            ms = max(1000, int((nxt - now).total_seconds() * 1000))
+            self._health_timer.start(min(ms, 86400000))
+        except Exception:
+            self._health_timer.start(3600000)
+
+    def _on_health_check_timer(self):
+        try:
+            from engine import health_check as hc
+            now = hc.now_cn()
+            if hc.is_trade_day(now):
+                self._run_health_check("premarket")
+                self._health_last_premarket = now.strftime("%Y%m%d")
+            self._schedule_health_timer()
+        except Exception:
+            try:
+                self._health_timer.start(3600000)
+            except Exception:
+                pass
+
+    def _health_auto_repair(self, rep):
+        """只修复白名单里安全的“该跑没跑”：scheduler / 4 个定时器 / 昨日预筛选补跑。
+
+        规则：每条每天最多尝试一次；不改数据文件/不联网/不发推送/不自动更新。
+        昨日预筛选是长任务：只允许交易日 09:20-09:30、任务已启用；用后台线程调用
+        既有 scheduler._auto_trigger_post_market（不新写扫描逻辑），3 分钟后复查一次。
+        """
+        try:
+            from engine import health_check as hc
+            now = hc.now_cn()
+            today = now.strftime("%Y%m%d")
+        except Exception:
+            return False
+        done = getattr(self, "_health_repair_done", None)
+        if done is None:
+            done = self._health_repair_done = {}
+        timer_attrs = {"_index_quote_timer", "_overview_concept_timer",
+                       "_emotion_intraday_timer", "_detect_timer"}
+        did = False
+        for it in rep.get("items", []):
+            if it.get("tier") != "core" or it.get("status") != "fail":
+                continue
+            _id = str(it.get("id") or "")
+            _key = today + ":" + _id
+            if _key in done:
+                continue
+            try:
+                if _id == "scheduler":
+                    sch = getattr(self, "scheduler", None)
+                    if sch is not None and not getattr(sch, "is_running", False) and hasattr(sch, "start"):
+                        sch.start()
+                        done[_key] = today
+                        did = True
+                        self._log("[体检] 自动恢复：已重新启动调度器")
+                elif _id in timer_attrs:
+                    t = getattr(self, _id, None)
+                    if t is not None and hasattr(t, "start") and not t.isActive():
+                        t.start()
+                        done[_key] = today
+                        did = True
+                        self._log("[体检] 自动恢复：已启动 " + str(it.get("title", _id)))
+                elif _id == "prescreen":
+                    sch = getattr(self, "scheduler", None)
+                    in_window = (now.hour == 9 and 20 <= now.minute < 30)
+                    if not in_window or sch is None:
+                        continue
+                    if not bool(getattr(sch, "task_enabled", {}).get("post_market", True)):
+                        continue
+                    try:
+                        from domain.calendar import previous_trade_day
+                        pv = previous_trade_day(now).strftime("%Y%m%d")
+                    except Exception:
+                        continue
+                    # 只调用既有自动盘后入口；放到 daemon 线程，避免全市场扫描卡死主界面
+                    import threading as _threading
+                    _th = _threading.Thread(
+                        target=getattr(sch, "_auto_trigger_post_market", lambda *a: None),
+                        args=("体检自动补跑", pv), daemon=True)
+                    _th.start()
+                    done[_key] = today
+                    did = True
+                    self._log(f"[体检] 自动恢复：已后台补跑 {pv} 盘后预筛选，3 分钟后复查")
+                    QTimer.singleShot(180000, lambda: self._run_health_check("premarket"))
+            except Exception as e:
+                try:
+                    self._log(f"[体检] 自动恢复失败 {it.get('title', '')}: {e}")
+                except Exception:
+                    pass
+        return did
+
+    def _update_health_chip(self, rep):
+        """刷新左上角状态摘要：核心失败红、核心待检黄、全绿绿（不显示“体检”字样）。"""
+        btn = getattr(self, "_left_health_btn", None)
+        if btn is None:
+            return
+        core = (rep or {}).get("core_status", "")
+        cc = (rep or {}).get("core_counts", {})
+        c = (rep or {}).get("counts", {})
+        if core == "fail":
+            txt, col = "● 核心异常", "#f85149"
+        elif core == "warn":
+            txt, col = "● 核心待检", "#d29922"
+        elif core == "pass":
+            txt, col = "● 核心通过", "#2ea043"
+        else:
+            txt, col = "● 状态未检", "#8b949e"
+        if core == "pass" and c.get("warn", 0):
+            txt += f" · 次要 {c.get('warn')} 提醒"
+        try:
+            btn.setText(txt + "  ›")
+            btn.setStyleSheet("text-align:left; padding:6px 10px; border:none; font-size:13px; "
+                              "font-weight:bold; color:" + col + ";")
+            btn.setToolTip(
+                f"点击查看完整状态 · 最近 {rep.get('at', '')} · 核心 绿 {cc.get('pass', 0)} / 红 {cc.get('fail', 0)}")
+        except Exception:
+            pass
+
+    def _show_health_report(self):
+        """点状态摘要：显示最近一次完整状态（不写 [体检] 前缀）；可在这里重新检测数据源。"""
+        rep = getattr(self, "_last_health_report", None)
+        if not rep:
+            QMessageBox.information(self, "状态", "尚无体检报告；开机 8 秒后或交易日 09:20 生成。")
+            return
+        emoji = {"pass": "🟢", "warn": "🟡", "skip": "🟡", "fail": "🔴"}
+        lines = [f"{rep.get('at', '')} · {rep.get('trigger', '')}", ""]
+        core_items = [it for it in rep.get("items", []) if it.get("tier") == "core"]
+        sec_items = [it for it in rep.get("items", []) if it.get("tier") != "core"]
+        lines.append("───── 核心 ─────")
+        for i, it in enumerate(core_items, 1):
+            lines.append(f"{emoji.get(it.get('status'), '⚪')} [核心] {i}. {it.get('title','')}：{it.get('detail','')}")
+        lines.append("")
+        lines.append("───── 次要 ─────")
+        for i, it in enumerate(sec_items, len(core_items) + 1):
+            lines.append(f"{emoji.get(it.get('status'), '⚪')} {i}. {it.get('title','')}：{it.get('detail','')}")
+        lines.append("")
+        lines.append("完整报告：logs/health/latest.json")
+        mb = QMessageBox(self)
+        mb.setWindowTitle("状态")
+        mb.setText("\n".join(lines))
+        _redetect = mb.addButton("重新检测", QMessageBox.ActionRole)
+        mb.addButton("关闭", QMessageBox.AcceptRole)
+        mb.exec_()
+        if mb.clickedButton() is _redetect:
+            self._on_detect_check()
+
+    def _run_health_check(self, trigger="boot"):
+        try:
+            from engine import health_check as hc
+            rep = hc.collect_report(self, trigger, now=hc.now_cn())
+            # 白名单自动修复：只处理“停了”的安全项（调度器/定时器），每天最多一次；
+            # 预筛选补跑等较重动作留给后续单独接入，避免体检自动触发长任务阻塞主线程。
+            if rep.get("core_status") == "fail":
+                try:
+                    if self._health_auto_repair(rep):
+                        rep = hc.collect_report(self, trigger, now=hc.now_cn())
+                except Exception:
+                    pass
+            hc.write_report(rep)
+            self._last_health_report = rep
+            self._update_health_chip(rep)
+            c = rep.get("counts", {})
+            prefix = "开机体检" if trigger == "boot" else "盘前体检"
+            # 按 tier 排序后逐项贴日志：灯在 [体检] 后、序号前，核心带 [核心]
+            _emoji = {"pass": "🟢", "warn": "🟡", "skip": "🟡", "fail": "🔴"}
+            self._log(f"[体检] ───── {prefix} {rep.get('at', '')} ─────")
+            for _i, it in enumerate(rep.get("items", []), 1):
+                _tag = " [核心]" if it.get("tier") == "core" else ""
+                self._log(f"[体检] {_emoji.get(it.get('status'), '⚪')}{_tag} {_i}. "
+                          f"{it.get('title', '')}：{it.get('detail', '')}")
+            core = rep.get("core_status", "")
+            cc = rep.get("core_counts", {})
+            summary = (f"{prefix}: 核心通过 {cc.get('pass', 0)} | 核心异常 {cc.get('fail', 0)} | "
+                       f"提醒 {c.get('warn', 0)} | 异常 {c.get('fail', 0)}")
+            self._log("[体检·汇总] " + summary)
+            if core == "fail":
+                self._log("[体检] !!! 核心体检未通过：请先处理上面标 🔴 [核心] 的项 !!!")
+            if getattr(self, "_status", None) is not None and rep.get("overall") in ("fail", "warn"):
+                self._status.showMessage(summary + "（详情 logs/health/latest.json）", 10000)
+            return rep
+        except Exception as e:
+            try:
+                self._log(f"[体检] 执行失败: {e}")
+            except Exception:
+                pass
+            return None
+
+    def _apply_refresh_intervals(self):
+        """保存设置后立即套用 4 个刷新节拍（仅盘中生效；贪恐固定计算时点不变）。"""
+        try:
+            self._index_quote_timer.setInterval(int(get_setting(self._settings, "refresh/index_minutes")) * 60000)
+        except Exception:
+            pass
+        try:
+            self._overview_concept_timer.setInterval(int(get_setting(self._settings, "refresh/concept_minutes")) * 60000)
+        except Exception:
+            pass
+        try:
+            self._emotion_intraday_timer.setInterval(int(get_setting(self._settings, "refresh/emotion_minutes")) * 60000)
+        except Exception:
+            pass
+        try:
+            self._detect_timer.setInterval(int(get_setting(self._settings, "refresh/detect_minutes")) * 60000)
+        except Exception:
+            pass
+
     # ── 四大指数报价/家数（公开数据，后台拉取）──────────────────────────────
     _INDEX_QUOTE_MS = 10 * 60 * 1000        # 盘中每 10 分钟一次
 
@@ -6919,7 +7287,10 @@ class MainWindow(QMainWindow):
         self._index_quotes = {}
         self._index_quote_worker = None
         timer = QTimer(self)
-        timer.setInterval(self._INDEX_QUOTE_MS)
+        try:
+            timer.setInterval(int(get_setting(self._settings, "refresh/index_minutes")) * 60000)
+        except Exception:
+            timer.setInterval(self._INDEX_QUOTE_MS)
         timer.timeout.connect(self._refresh_index_quotes)
         timer.start()
         self._index_quote_timer = timer
@@ -7419,8 +7790,79 @@ class MainWindow(QMainWindow):
             kline = getattr(self, "_kline", None)
             if kline is not None:
                 kline.focus_day(date_str)
+            # 双击历史日 K 而本地没有该日 1 分钟数据：像通达信一样直接后台补这一只这一天，
+            # 不让用户去数据窗口手工填日期/确认；下载完自动重开本面板。
+            try:
+                has = False
+                dfm = prov.get_minute_kline(code, 1, date_str, "none")
+                has = dfm is not None and len(dfm) > 0
+                if not has:
+                    self._auto_fetch_intraday_minute(code, name, date_str)
+            except Exception:
+                pass
         except Exception as e:
             self._log(f"[Minute K-line] open failed: {e}")
+
+    def _auto_fetch_intraday_minute(self, code, name, date_str):
+        """分时缺该日 1 分钟数据 → 只补这一只/这一天（复用 MinuteDownloadWorker，不弹确认）。"""
+        key = (str(code), str(date_str))
+        tried = getattr(self, "_auto_minute_tried", None)
+        if tried is None:
+            tried = self._auto_minute_tried = set()
+        w = getattr(self, "_auto_minute_worker", None)
+        if w is not None and w.isRunning():
+            return
+        if key in tried:
+            return
+        tried.add(key)   # 失败/无数据也不再自动重复请求，避免死循环
+        try:
+            from engine.minute_process_worker import MinuteDownloadProcessWorker as MinuteDownloadWorker
+            from engine.minute_downloader import _market_sub
+            from engine.downloader import is_download_active
+            if is_download_active():
+                self._log("[分时] 有下载在进行，暂不自动补该日分钟（让位给手动下载）")
+                return
+            self._log(f"[分时] 本地无 {date_str} 分钟数据，自动补取 {code} ...")
+            try:
+                panel = getattr(self, "_minute_panel", None)
+                if panel is not None:
+                    panel._hint.setText("正在自动加载该日 1 分钟数据 ...")
+            except Exception:
+                pass
+            w = MinuteDownloadWorker(self._tdx_path, [1], start_date=date_str,
+                                     end_date=date_str,
+                                     stock_list=[(code, _market_sub(code))], parent=self,
+                                     use_global_lock=False)   # 小补数不抢全市场下载锁
+            w.sig_log.connect(lambda m: self._log("[分时] " + str(m)))
+            w.sig_finished.connect(self._on_auto_intraday_minute_done)
+            self._auto_minute_worker = w
+            w.start()
+        except Exception as e:
+            self._log(f"[分时] 自动补分钟数据失败: {e}")
+
+    def _abort_auto_intraday_minute(self):
+        """用户开始手动分钟线下载时，先停掉自动分时小补数，手动任务优先。"""
+        w = getattr(self, "_auto_minute_worker", None)
+        if w is not None and w.isRunning():
+            try:
+                w.abort()
+            except Exception:
+                pass
+
+    def _on_auto_intraday_minute_done(self, result):
+        """自动补该日分钟数据结束：当前面板若还是这只/这天，就重开一次读本地并显示。"""
+        w = self.sender()
+        if w is getattr(self, "_auto_minute_worker", None):
+            w.deleteLater()
+            self._auto_minute_worker = None
+        panel = getattr(self, "_minute_panel", None)
+        if panel is None:
+            return
+        code = str(getattr(panel, "_code", "") or "")
+        date_str = str(getattr(panel, "_date_str", "") or "").replace("-", "")[:8]
+        name = str(getattr(panel, "_name", "") or "")
+        if code and date_str:
+            self._open_minute_panel(code, name, date_str)
 
     def _step_minute_day(self, delta):
         """分时图上滚轮：切到相邻交易日（±1），越界就停住。"""

@@ -16,13 +16,35 @@ from ui.safe_worker import SafeWorker
 from ui.fieldset import FieldsetGroupBox
 from ui.theme import _tokens as theme_tokens
 from engine.downloader import DownloadWorker, source_order_for
-from engine.minute_worker import MinuteDownloadWorker
+from engine.minute_process_worker import MinuteDownloadProcessWorker as MinuteDownloadWorker
 from engine.data_integrity import IntegrityWorker, IntegrityEngine, RepairWorker
 from engine.scheduler import minute_periods_setting
 
 # 节假日校准的「不采用」原因文案（domain.calendar.holiday_status()["last_check"].reason）。
 # 以前失败一律写“数据源不可用”，把「官方还没公布次年安排」这种正常情况也报成故障
 # （2027 年就是这种），所以按原因分开说。
+# 目录计数缓存：只按目录 mtime_ns 失效；数据窗口打开时不再同步 os.listdir 几千个文件（先缓解卡顿）
+# 只用于概览的只数展示，不参与任何数据日期/下载决策。
+_DIR_COUNT_CACHE = {}
+
+
+def _cached_file_count(dirpath, suffix):
+    try:
+        sig = os.stat(dirpath).st_mtime_ns
+    except OSError:
+        return 0
+    key = (dirpath, suffix)
+    rec = _DIR_COUNT_CACHE.get(key)
+    if rec is not None and rec[0] == sig:
+        return rec[1]
+    try:
+        n = sum(1 for fn in os.listdir(dirpath) if fn.endswith(suffix))
+    except OSError:
+        return 0
+    _DIR_COUNT_CACHE[key] = (sig, n)
+    return n
+
+
 _HOLIDAY_REASON_TEXT = {
     "unpublished": "官方安排尚未发布（沿用预估日历）",
     "incomplete": "数据不完整（本轮不采用）",
@@ -299,6 +321,8 @@ class _OverviewCard(FieldsetGroupBox):
 
 
 class DataDialog(QDialog):
+    # 概览目录统计在后台线程算完 → 回主线程（只更新展示，不参与日期/下载决策）
+    _sig_overview_counts = pyqtSignal(str, object, object)
 
     def __init__(self, main_window, parent=None, on_log=None):
         super().__init__(parent or main_window)
@@ -322,7 +346,65 @@ class DataDialog(QDialog):
         self._init_ui()
         self._init_range_controls()
         disable_scroll_on_selectors(self)
+        self._overview_counts = None
+        self._overview_counts_loading = False
+        self._overview_latest = ""
+        self._overview_today = ""
+        self._sig_overview_counts.connect(self._on_overview_counts_ready)
         self._auto_detect()
+        self._adopt_running_downloaders_for_stop()
+
+    def _adopt_running_downloaders_for_stop(self):
+        """重新打开数据窗口时，接管主窗口中仍在后台运行的日线/分钟线任务。
+
+        目的：关闭窗口后任务继续（既有行为不变、不弹确认），但再次打开时
+        「停止」按钮必须可用。原实现：closeEvent 把 worker 移交主窗口并清空
+        self._worker，重新打开后按钮仍是构造时的灰色，停止函数也只认 self._worker。
+        这里只做“重新接管”：把 worker 引用接回来、启用停止/禁用开始，并把
+        进度/日志/完成信号重新接到本窗口的现有处理函数。
+        """
+        mw = self._mw
+        pairs = (
+            ("_bg_downloader", "_worker", "_dl_btn", "_stop_btn",
+             ("_on_dl_progress", "_on_dl_log", "_on_dl_finished")),
+            ("_bg_minute_downloader", "_minute_worker", "_minute_btn", "_minute_stop_btn",
+             ("_on_minute_progress", "_on_minute_log", "_on_minute_finished")),
+        )
+        for bg_attr, worker_attr, start_attr, stop_attr, handlers in pairs:
+            w = getattr(mw, bg_attr, None)
+            if w is None or not callable(getattr(w, "isRunning", None)) or not w.isRunning():
+                continue
+            setattr(self, worker_attr, w)
+            try:
+                getattr(self, start_attr).setEnabled(False)
+                getattr(self, stop_attr).setEnabled(True)
+            except Exception:
+                pass
+            for sig_name, handler_name in zip(("sig_progress", "sig_log", "sig_finished"), handlers):
+                sig = getattr(w, sig_name, None)
+                handler = getattr(self, handler_name, None)
+                if sig is None or handler is None:
+                    continue
+                try:
+                    sig.disconnect(handler)     # 避免反复打开窗口重复接同一 handler
+                except Exception:
+                    pass
+                try:
+                    sig.connect(handler)
+                except Exception:
+                    pass
+            if bg_attr == "_bg_minute_downloader":
+                # 重开窗口也要恢复「第i/N块」进度文本
+                _sc = getattr(w, "sig_chunk", None)
+                if _sc is not None:
+                    try:
+                        _sc.disconnect(self._on_minute_chunk)
+                    except Exception:
+                        pass
+                    try:
+                        _sc.connect(self._on_minute_chunk)
+                    except Exception:
+                        pass
 
     def _save_size(self):
         self._s.setValue("ui/data_dialog/width", max(self.width(), self.minimumWidth()))
@@ -1272,14 +1354,17 @@ class DataDialog(QDialog):
 
 
     def _update_overview_local(self, latest, today):
-        """更新概览页的日线状态卡。"""
+        """更新概览页的日线状态卡（只读/展示；目录计数在后台算）。"""
+        self._overview_latest = latest
+        self._overview_today = today
         expected = self._expected_latest_trade_date()
-        day_count = self._count_day_files(self._get_data_dir())
+        counts = getattr(self, "_overview_counts", None)
+        day_count = counts[0] if counts is not None else None
         if latest:
+            day_text = f"日线 {day_count} 只" if day_count is not None else "日线统计中..."
             text = (
                 f"本地最新 {latest[:4]}-{latest[4:6]}-{latest[6:8]} | "
-                f"最新交易日 {expected[:4]}-{expected[4:6]}-{expected[6:8]} | "
-                f"日线 {day_count} 只")
+                f"最新交易日 {expected[:4]}-{expected[4:6]}-{expected[6:8]} | {day_text}")
             state = "green" if latest >= expected else "red"
         else:
             text = "未检测到 .day 数据"
@@ -1290,6 +1375,45 @@ class DataDialog(QDialog):
             self._daily_card.set_light(state)
         self._update_factor_status()
         self._update_holiday_status()
+        if counts is None:
+            # 首次/目录变化：后台统计，UI 先显示“统计中...”（不阻塞主线程）
+            self._request_overview_counts_async()
+
+    def _request_overview_counts_async(self, data_dir=None):
+        if getattr(self, "_overview_counts_loading", False):
+            return
+        self._overview_counts_loading = True
+        data_dir = data_dir or self._get_data_dir()
+        try:
+            import threading
+
+            def _work(d=data_dir):
+                try:
+                    dc = self._count_day_files(d)
+                    fc = self._count_factor_files(d)
+                except Exception:
+                    dc = fc = None
+                try:
+                    self._sig_overview_counts.emit(d, dc, fc)
+                except Exception:
+                    pass
+
+            threading.Thread(target=_work, name="overview-counts", daemon=True).start()
+        except Exception:
+            self._overview_counts_loading = False
+
+    def _on_overview_counts_ready(self, data_dir, day_count, factor_count):
+        self._overview_counts_loading = False
+        try:
+            if data_dir != self._get_data_dir():
+                return
+            if day_count is None or factor_count is None:
+                return
+            self._overview_counts = (int(day_count), int(factor_count))
+            self._update_overview_local(getattr(self, "_overview_latest", ""),
+                                        getattr(self, "_overview_today", ""))
+        except Exception:
+            pass
 
     def _expected_latest_trade_date(self):
         """最近一个已完成收盘的交易日；当日 15:00 前不把当日算作应完成日。"""
@@ -1332,8 +1456,13 @@ class DataDialog(QDialog):
         if not hasattr(self, "_ov_factor_lbl"):
             return
         data_dir = self._get_data_dir()
-        day_count = self._count_day_files(data_dir)
-        factor_count = self._count_factor_files(data_dir)
+        counts = getattr(self, "_overview_counts", None)
+        if counts is None:
+            self._ov_factor_lbl.setText("统计中...")
+            if hasattr(self, "_factor_card"):
+                self._factor_card.set_light("yellow")
+            return
+        day_count, factor_count = counts
         if day_count == 0:
             text = "未检测到日线数据"
             state = "yellow"
@@ -1354,22 +1483,15 @@ class DataDialog(QDialog):
         total = 0
         for mkt in ("sh", "sz"):
             lday = os.path.join(data_dir, "vipdoc", mkt, "lday")
-            if not os.path.isdir(lday):
-                continue
-            try:
-                total += sum(1 for fn in os.listdir(lday) if fn.endswith(".day"))
-            except Exception:
-                continue
+            if os.path.isdir(lday):
+                total += _cached_file_count(lday, ".day")
         return total
 
     def _count_factor_files(self, data_dir):
         xdxr_dir = os.path.join(data_dir, "xdxr")
         if not os.path.isdir(xdxr_dir):
             return 0
-        try:
-            return sum(1 for fn in os.listdir(xdxr_dir) if fn.endswith(".json"))
-        except Exception:
-            return 0
+        return _cached_file_count(xdxr_dir, ".json")
 
     def _update_holiday_status(self):
         if not hasattr(self, "_ov_holiday_lbl"):
@@ -1683,7 +1805,7 @@ class DataDialog(QDialog):
             data_dir = self._get_data_dir()
             self._dir_edit.setText(data_dir)
 
-            latest = self._scan_latest_date(data_dir)
+            latest = self._cached_system_latest_date(data_dir) or self._scan_latest_date(data_dir)
             today = dt_mod.now().strftime('%Y%m%d')
             expected = self._expected_latest_trade_date()
             expected_qdate = QDate(int(expected[:4]), int(expected[4:6]), int(expected[6:8]))
@@ -1721,6 +1843,26 @@ class DataDialog(QDialog):
         # 区间记忆优先：用户显式设置过区间时回填并保持区间模式（未被默认填充覆盖）
         self._restore_range_memory()
         self._update_range_ui()
+    def _cached_system_latest_date(self, data_dir):
+        """复用主窗口 _StatusWorker 后台算好的“数据日期”，避免 UI 线程重读 200 个 .day 文件。
+
+        只在数据目录一致且已拿到形如 数据日期: YYYYMMDD 的有效值时使用；空/不匹配/
+        尚未算完 → 返回空串，让调用方回退原来的 _scan_latest_date（不改变日期口径）。
+        """
+        try:
+            mw_dir = str(getattr(self._mw, "_tdx_path", "") or "")
+            if mw_dir and os.path.normpath(str(data_dir)) != os.path.normpath(mw_dir):
+                return ""
+            text = str(getattr(self._mw, "_system_status_text", "") or "")
+            for line in text.splitlines():
+                if line.strip().startswith("数据日期:"):
+                    val = line.split(":", 1)[1].strip()
+                    if len(val) == 8 and val.isdigit():
+                        return val
+        except Exception:
+            pass
+        return ""
+
     def _scan_latest_date(self, data_dir):
         latest = ''
         for mkt_sub in ['sh', 'sz']:
@@ -1770,6 +1912,17 @@ class DataDialog(QDialog):
         depth_row.addStretch()
         lay.addLayout(depth_row)
 
+        # 下载范围：全市场 / 仅当前股票（目的：看某只股票历史分时不必拖全市场，省时间省资源）
+        scope_row = QHBoxLayout()
+        scope_row.addWidget(QLabel("下载范围:"))
+        self._minute_scope_combo = QComboBox()
+        self._minute_scope_combo.addItems(["全市场", "仅当前股票"])
+        self._minute_scope_combo.setToolTip(
+            "仅当前股票 = 右上角 K 线正在显示的股票；只补这一只，更快更省资源")
+        scope_row.addWidget(self._minute_scope_combo)
+        scope_row.addStretch()
+        lay.addLayout(scope_row)
+
         self._minute_prog = QProgressBar()
         lay.addWidget(self._minute_prog)
         self._minute_btn = QPushButton("开始下载")
@@ -1794,13 +1947,35 @@ class DataDialog(QDialog):
         if start_date > end_date:
             QMessageBox.warning(self, "提示", "分钟线起始日期不能晚于终止日期")
             return
+        # 仅当前股票：只把当前 K 线股票传给原 MinuteDownloadWorker（断点机制不变）
+        stock_list = None
+        if getattr(self, "_minute_scope_combo", None) is not None and \
+                self._minute_scope_combo.currentText() == "仅当前股票":
+            code = str(getattr(getattr(self._mw, "_kline", None), "_code", "") or "").strip()
+            if not code:
+                QMessageBox.warning(self, "提示", "当前没有选中的 K 线股票，请先选择一只股票")
+                return
+            # MinuteDownloader.download 的 stock_list 要求 (code, market) 二元组；
+            # 只传字符串会在 "for code, mkt in queue" 处解包失败（审查发现的 bug）。
+            from engine.minute_downloader import _market_sub
+            stock_list = [(code, _market_sub(code))]
+        # 手动分钟下载优先：先停掉主窗口的历史分时自动小补数（它故意不占全市场下载锁）
+        try:
+            _abort_auto = getattr(self._mw, "_abort_auto_intraday_minute", None)
+            if callable(_abort_auto):
+                _abort_auto()
+        except Exception:
+            pass
         self._minute_btn.setEnabled(False)
         self._minute_stop_btn.setEnabled(True)
         self._minute_worker = MinuteDownloadWorker(
-            self._get_data_dir(), periods, start_date=start_date, end_date=end_date)
+            self._get_data_dir(), periods, start_date=start_date, end_date=end_date,
+            stock_list=stock_list)
+        self._minute_chunk = (0, 0)     # (当前块, 总块数)；0 表示未分块
         self._minute_worker.sig_progress.connect(self._on_minute_progress)
         self._minute_worker.sig_log.connect(self._on_minute_log)
         self._minute_worker.sig_finished.connect(self._on_minute_finished)
+        self._minute_worker.sig_chunk.connect(self._on_minute_chunk)
         self._minute_worker.start()
 
     def _stop_minute_download(self):
@@ -1814,6 +1989,10 @@ class DataDialog(QDialog):
         sb = self._minute_log_edit.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _on_minute_chunk(self, index, total, start, end):
+        """自动分块开始：记录块号，进度条改成「第 i/N 块 · 总计 pct%」。"""
+        self._minute_chunk = (int(index), int(total))
+
     def _on_minute_progress(self, cur, total):
         if cur < 0:
             # 连接阶段：与日线下载同一进度协议（负值表示连接中）
@@ -1821,9 +2000,18 @@ class DataDialog(QDialog):
             self._minute_prog.setValue(-cur)
             self._minute_prog.setFormat('连接数据源...')
         elif total > 0:
-            self._minute_prog.setMaximum(total)
-            self._minute_prog.setValue(cur)
-            self._minute_prog.setFormat(f'{cur} / {total}')
+            ch_i, ch_t = getattr(self, "_minute_chunk", (0, 0))
+            if ch_t > 0:
+                # 总进度 = 已完成块 + 当前块内比例；避免每块从 0 开始看不出整体
+                pct = int(round(((ch_i - 1) * 100.0 + 100.0 * cur / max(total, 1))))
+                pct = max(0, min(100, pct))
+                self._minute_prog.setMaximum(100)
+                self._minute_prog.setValue(pct)
+                self._minute_prog.setFormat(f'第 {ch_i}/{ch_t} 块 · 总计 {pct}%')
+            else:
+                self._minute_prog.setMaximum(total)
+                self._minute_prog.setValue(cur)
+                self._minute_prog.setFormat(f'{cur} / {total}')
         else:
             self._minute_prog.setMaximum(1)
             self._minute_prog.setValue(0)

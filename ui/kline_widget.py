@@ -271,6 +271,7 @@ class KLineWidget(QWidget):
 
     _FONT = QFont("Microsoft YaHei", 9)
     sig_double_clicked = pyqtSignal(str, str, str)  # code, name, date YYYYMMDD
+    sig_need_more = pyqtSignal()                    # 「显示根数=全部」滚到最左：要更早 800 根
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -427,19 +428,18 @@ class KLineWidget(QWidget):
         self._vline_vol.hide()
 
     def _show_focus_band(self, xi: int) -> None:
-        """该日蜡烛外框高亮：一根半透明的竖向色带。"""
+        """该日高亮：改为当日K线中轴上的金色细虚线（不再用大面积黄色色带，避免太亮）。"""
         band = getattr(self, "_focus_band", None)
         try:
             if band is None:
-                band = pg.LinearRegionItem(
-                    values=(xi - 0.45, xi + 0.45), orientation="vertical",
-                    movable=False, brush=pg.mkBrush(255, 193, 7, 80),
-                    pen=pg.mkPen((255, 193, 7, 220), width=1))
-                band.setZValue(-6)
+                band = pg.InfiniteLine(
+                    pos=xi, angle=90, movable=False,
+                    pen=pg.mkPen((210, 153, 34, 170), width=1, style=pgQtCore.Qt.DashLine))
+                band.setZValue(30)
                 self._plot_k.addItem(band, ignoreBounds=True)
                 self._focus_band = band
             else:
-                band.setRegion((xi - 0.45, xi + 0.45))
+                band.setPos(xi)
                 band.show()
         except Exception:
             pass
@@ -501,6 +501,8 @@ class KLineWidget(QWidget):
         self._focus_date = focus_date
         self._tag = tag
         self._signal_date = signal_date
+        # 往前加载更多时仍可保留原来的 U/标记（show_meta 由主窗口传入）
+        self._last_meta = meta
 
         self._hud_label.setText(
             f"<span style='color:#58a6ff;font-weight:bold;font-size:{fs(19)}px'>{code}</span>"
@@ -833,8 +835,17 @@ class KLineWidget(QWidget):
 
     # ── 视图范围保存（定时器，500ms 去抖）──
     def _on_range_changed(self):
-        """K线图视图变化时延迟保存 X 轴范围"""
+        """K线图视图变化时延迟保存 X 轴范围；「全部」接近最左时请求更早一批。"""
         self._save_view_timer.start()
+        try:
+            # 目的：显示根数=全部 时每次只加载 800 根，往左翻到边界再取更早 800 根；
+            # 不一次读整只股票全部历史，低配机也不会为所有股票预载历史。
+            if self._view_bars_setting() == 0.0 and self._n > 0:
+                x0 = self._plot_k.getViewBox().viewRange()[0][0]
+                if x0 <= 30:
+                    self.sig_need_more.emit()
+        except Exception:
+            pass
 
     def _do_save_range(self):
         """保存相对视图位置（距末尾的偏移量），跨股票通用"""
