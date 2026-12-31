@@ -1,6 +1,6 @@
 # ================= 必需依赖（运行时） =================
 # Python 3.10-3.12 required (install from python.org and check "Add Python to PATH")
-# 版本锁定为 V4.1.7 发布前实测通过的一组（含 Qt 运行时与 sip）；
+# 版本锁定为 V5.0.9 发布前实测通过的一组（含 Qt 运行时与 sip）；
 # pandas / numpy 取「仍支持 Python 3.10 的最后版本」：pandas 3.x、numpy 2.3+ 需要 Python >= 3.11。
 # 全是上界开放的 >= 时，新机器会拉到当天最新的大版本（pandas 3.x / numpy 2.x 等），
 # 本仓库未改一行代码也可能启动即崩；升级依赖请先跑全量测试再改这里的版本号。
