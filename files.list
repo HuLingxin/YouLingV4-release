@@ -126,6 +126,7 @@ ui/plot_settings.py
 ui/safe_worker.py
 ui/search_dialog.py
 ui/settings_dialog.py
+ui/settings_schema.py
 ui/stall_watch.py
 ui/strategy_manager_dialog.py
 ui/task_config_dialog.py

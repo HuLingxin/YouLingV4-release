@@ -15,6 +15,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import Qt, QDate, pyqtSignal, QSettings, QTimer, QPoint, QEvent
 from PyQt5.QtGui import QFont, QIcon, QTextCharFormat, QColor
+from ui.settings_schema import get_setting
 
 from config import APP_NAME, APP_VERSION, ICON_FILE, ROOT_DIR, STRATEGY_DIR
 from engine.app_settings import (INI_FORMAT, INI_PATH, NET_MODE_KEY, NET_PROXY_KEY,
@@ -911,7 +912,7 @@ class MainWindow(QMainWindow):
     # ── 中间列按钮 QSS：构造期与换肤期共用同一来源（ui.theme._tokens）──
     def _theme_tokens_now(self):
         """主窗口当前主题的语义色表。"""
-        return theme_tokens.palette(self._settings.value("theme", "浅色") == "深色")
+        return theme_tokens.palette(get_setting(self._settings, "theme") == "深色")
 
     def _center_tool_qss(self, checkable=False, tp=None, fs_pct=None):
         """中间列工具按钮（搜索/复制/分析/预筛选/自选/成交排行）。"""
@@ -1015,8 +1016,8 @@ class MainWindow(QMainWindow):
     def _apply_theme(self):
         """应用浅色/深色主题 + 字体百分比缩放。"""
         from PyQt5.QtGui import QPalette, QColor
-        is_dark = self._settings.value("theme", "浅色") == "深色"
-        fs_pct = self._settings.value("font_scale", 100, type=int) / 100.0
+        is_dark = get_setting(self._settings, "theme") == "深色"
+        fs_pct = get_setting(self._settings, "font_scale") / 100.0
         app = QApplication.instance()
         # 应用默认字体按 font_scale 缩放（幂等：始终从基准字体出发，避免重复应用叠加）
         try:
@@ -1052,6 +1053,20 @@ class MainWindow(QMainWindow):
             app.setPalette(p)
         else:
             app.setPalette(app.style().standardPalette())
+
+        # 复选框指示器：Fusion 深色下默认边框与背景同色 → 统一用主题 token 自绘边框/选中底
+        try:
+            app.setStyleSheet(
+                "QCheckBox::indicator { width: 14px; height: 14px; "
+                f"border: 1px solid {tp['text_muted']}; border-radius: 3px; "
+                f"background: {tp['surface']}; }}"
+                f"QCheckBox::indicator:hover {{ border-color: {tp['focus']}; }}"
+                f"QCheckBox::indicator:checked {{ background: {tp['primary']}; "
+                f"border-color: {tp['primary']}; }}"
+                f"QCheckBox::indicator:disabled {{ border-color: {tp['border']}; }}"
+            )
+        except Exception:
+            pass
 
         # ── 主题颜色变量（唯一来源：ui.theme._tokens）──
         bg_table = tp["canvas"]; bg_log = tp["surface"]; border = tp["border"]; fg = tp["text"]
@@ -2302,12 +2317,12 @@ class MainWindow(QMainWindow):
 
     def _scanner_adj_mode(self) -> str:
         """读取UI复权设置，转 scanner 口径(qfq/hfq/none)。"""
-        adj = self._settings.value("adj_mode", "前复权")
+        adj = get_setting(self._settings, "adj_mode")
         return {"前复权": "qfq", "后复权": "hfq", "不复权": "none"}.get(adj, "qfq")
 
 
     def _init_provider(self, tdx_path):
-        ds = self._settings.value("data_source", "Eltdx")
+        ds = get_setting(self._settings, "data_source")
         if ds in ("MiniQmt", "PyTdx", "Mootdx"):
             old = ds
             ds = "Eltdx"
@@ -2628,7 +2643,7 @@ class MainWindow(QMainWindow):
         出图走 GDI 离屏绘制，无 Qt 依赖，可直接在推送线程运行。
         """
         s = self._settings
-        enabled = s.value("push_image_enabled", True, type=bool)
+        enabled = get_setting(s, "push_image_enabled")
         secret = str(s.value("pushplus_image_secret", "") or "").strip()
         token = ""
         try:
@@ -2696,8 +2711,8 @@ class MainWindow(QMainWindow):
             return
         prefixes = self._build_prefixes()
         self.scheduler.set_prefixes(prefixes)
-        exclude_st = not self._settings.value("inc_st", False, type=bool)
-        exclude_xst = not self._settings.value("inc_xst", False, type=bool)
+        exclude_st = not get_setting(self._settings, "inc_st")
+        exclude_xst = not get_setting(self._settings, "inc_xst")
         self.scheduler.set_st_filter(exclude_st, exclude_xst)
         # 同步每个任务的策略
         for task_id in ["data_sync", "post_market", "intraday_scan", "intraday_push"]:
@@ -2993,7 +3008,7 @@ class MainWindow(QMainWindow):
         self._content_stack = QStackedWidget()
         from ui.overview_card import OverviewCard
         self._overview_card = OverviewCard(
-            is_dark=self._settings.value("theme", "浅色") == "深色",
+            is_dark=get_setting(self._settings, "theme") == "深色",
             data_dir=self._tdx_path,
             provider=getattr(self, "provider", None),
             v1_loader=getattr(self.fg_engine, "load_history", None),
@@ -3375,13 +3390,13 @@ class MainWindow(QMainWindow):
     def _build_prefixes(self) -> list:
         """根据 QSettings 板块筛选构建代码前缀列表。"""
         prefixes = []
-        if self._settings.value("inc_sh", True, type=bool):
+        if get_setting(self._settings, "inc_sh"):
             prefixes.append("60")
-        if self._settings.value("inc_sz", True, type=bool):
+        if get_setting(self._settings, "inc_sz"):
             prefixes.append("00")
-        if self._settings.value("inc_cy", True, type=bool):
+        if get_setting(self._settings, "inc_cy"):
             prefixes.append("30")
-        if self._settings.value("inc_kc", False, type=bool):
+        if get_setting(self._settings, "inc_kc"):
             prefixes.append("68")
         return prefixes or ["60", "00", "30", "68"]
 
@@ -3403,7 +3418,7 @@ class MainWindow(QMainWindow):
 
     def _hint_push_realtime_once(self):
         """启动提示：数据源无实时行情且启用了盘中推送时提示（静态检测，不联网）。"""
-        if self._settings.value("data_source", "TDX") != "TDX":
+        if get_setting(self._settings, "data_source") != "TDX":
             return
         sched = getattr(self, "scheduler", None)
         if sched is None or not sched.has_push_schedule():
@@ -3857,7 +3872,7 @@ class MainWindow(QMainWindow):
 
     def _on_search(self):
         """Open search dialog."""
-        is_dark = self._settings.value("theme", "浅色") == "深色"
+        is_dark = get_setting(self._settings, "theme") == "深色"
         dlg = SearchDialog(self, self.provider, self._on_search_select, None, is_dark,
                            on_toggle_watchlist=self._toggle_watch_stock,
                            watchlist_contains=lambda c: c in self._watchlist)
@@ -3947,7 +3962,7 @@ class MainWindow(QMainWindow):
 
     def _kline_max_bars(self):
         """K 线加载根数：设置「显示根数=全部」时返回 0（读全量历史），否则 800。"""
-        raw = str(self._settings.value("kline_view_bars", "") or "").strip()
+        raw = str(get_setting(self._settings, "kline_view_bars") or "").strip()
         return 0 if raw == "全部" else 800
 
     def _start_next_kline_load(self):
@@ -4086,7 +4101,7 @@ class MainWindow(QMainWindow):
                 if timer is not None:
                     timer.stop()
                 return
-            adj_mode = self._settings.value("adj_mode", "前复权")
+            adj_mode = get_setting(self._settings, "adj_mode")
             adj_map = {"前复权": "qfq", "后复权": "hfq", "不复权": "none"}
             adj = adj_map.get(adj_mode, "qfq")
             vb = self._kline._plot_k.getViewBox()
@@ -4271,7 +4286,7 @@ class MainWindow(QMainWindow):
 
     def _zero_pct_foreground(self):
         """0% 在浅色主题用黑色，深色主题用浅灰，保证可见。"""
-        dark = str(self._settings.value("theme", "浅色")) == "深色"
+        dark = str(get_setting(self._settings, "theme")) == "深色"
         return QColor("#c9d1d9") if dark else QColor(Qt.black)
 
     def _current_name_map(self):
@@ -4545,7 +4560,7 @@ class MainWindow(QMainWindow):
         popup = getattr(self, "_analysis_cal_popup", None)
         if popup is None:
             return
-        is_dark = self._settings.value("theme", "浅色") == "深色"
+        is_dark = get_setting(self._settings, "theme") == "深色"
         pb = "#1a1a2e" if is_dark else "#ffffff"
         pbd = "#30363d" if is_dark else "#d0d7de"
         popup.setStyleSheet(f"QFrame {{ background: {pb}; border: 1px solid {pbd}; border-radius: 4px; }}")
@@ -5565,6 +5580,10 @@ class MainWindow(QMainWindow):
     def _finish_source_detect(self):
         """检测结束（含异常）：复位运行标记与按钮，避免永久卡在「检测中」。"""
         self._src_detect_running = False
+        try:
+            self._src_detect_done_at = datetime.now()   # 设置页徽章显示「最近检测 HH:MM」
+        except Exception:
+            pass
         btn = getattr(self, "_src_detect_btn", None)
         if btn is not None:
             btn.setEnabled(True)
@@ -5637,7 +5656,7 @@ class MainWindow(QMainWindow):
         return value if found else None
 
     def _fwd_cache_key(self, code, date_str):
-        aj = self._settings.value("adj_mode", "前复权")
+        aj = get_setting(self._settings, "adj_mode")
         return (str(code), str(date_str), str(aj))
 
     def _get_cached_fwd(self, code, date_str):
@@ -7372,14 +7391,14 @@ class MainWindow(QMainWindow):
         try:
             from data.minute_provider import MinuteProvider
             from ui.intraday_panel import IntradayPanel
-            adj = self._settings.value("adj_mode", "前复权")
+            adj = get_setting(self._settings, "adj_mode")
             adj_map = {"前复权": "qfq", "后复权": "hfq", "不复权": "none"}
             adjust_mode = adj_map.get(adj, "qfq")
             baseline_close = self._previous_close_for_date(code, date_str, adjust_mode)
             price_scale = self._intraday_price_scale(code, date_str, adjust_mode)
             prov = MinuteProvider(self._tdx_path)
             panel = getattr(self, "_minute_panel", None)
-            is_dark = self._settings.value("theme", "浅色") == "深色"
+            is_dark = get_setting(self._settings, "theme") == "深色"
             if panel is None:
                 panel = IntradayPanel(code, name, date_str, prov,
                                       rt_provider=self.provider,
@@ -7459,7 +7478,7 @@ class MainWindow(QMainWindow):
             from ui.emotion_panel import EmotionPanel
             panel = EmotionPanel(
                 parent=self,
-                is_dark=self._settings.value("theme", "浅色") == "深色",
+                is_dark=get_setting(self._settings, "theme") == "深色",
                 data_dir=self._tdx_path,
                 provider=self.provider,
                 v1_loader=self.fg_engine.load_history,
@@ -7493,7 +7512,7 @@ class MainWindow(QMainWindow):
             from ui.emotion_panel import EmotionPanel
             panel = EmotionPanel(
                 parent=self,
-                is_dark=self._settings.value("theme", "浅色") == "深色",
+                is_dark=get_setting(self._settings, "theme") == "深色",
                 data_dir=self._tdx_path,
                 provider=self.provider,
                 v1_loader=self.fg_engine.load_history,

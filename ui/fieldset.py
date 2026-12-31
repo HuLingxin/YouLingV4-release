@@ -10,8 +10,10 @@ from ui.theme._tokens import RADIUS
 class FieldsetGroupBox(QFrame):
     """A transparent group box whose border is interrupted by the title."""
 
-    def __init__(self, title="", parent=None):
+    def __init__(self, title="", parent=None, compact=False, flat=False):
         super().__init__(parent)
+        self._compact = bool(compact)
+        self._flat = bool(flat)
         self._title = title
         self._marker = ""
         self._marker_color = "#2ea043"
@@ -31,8 +33,15 @@ class FieldsetGroupBox(QFrame):
         self.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Preferred)
 
         self._layout = QVBoxLayout(self)
-        self._layout.setContentsMargins(14, 14, 14, 12)
-        self._layout.setSpacing(8)
+        if self._compact:
+            self._layout.setContentsMargins(10, 8, 10, 8)
+            self._layout.setSpacing(5)
+        else:
+            self._layout.setContentsMargins(14, 14, 14, 12)
+            self._layout.setSpacing(8)
+        if self._flat:
+            self._layout.setContentsMargins(10, 2, 10, 4)
+            self._layout.setSpacing(4)
         self.setFont(self._content_font)
         self._update_margins()
 
@@ -75,7 +84,12 @@ class FieldsetGroupBox(QFrame):
 
     def _update_margins(self):
         metrics = QFontMetrics(self._title_font)
-        top = max(12, metrics.height() + 8)
+        if getattr(self, "_flat", False):
+            top = 2
+        elif getattr(self, "_compact", False):
+            top = max(8, metrics.height() + 4)
+        else:
+            top = max(12, metrics.height() + 8)
         margins = self._layout.contentsMargins()
         self._layout.setContentsMargins(margins.left(), top, margins.right(), margins.bottom())
         self.updateGeometry()
@@ -84,6 +98,9 @@ class FieldsetGroupBox(QFrame):
         super().paintEvent(event)
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing, True)
+        if getattr(self, "_flat", False):
+            painter.end()
+            return          # 设置页 flat 分组：不画边框/标题，只作单列清单的普通分隔
 
         metrics = QFontMetrics(self._title_font)
         line_y = max(2, metrics.height() // 2 + 1)

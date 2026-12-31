@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """下载并发自适应控制器。
 
 统一日线/分钟线下载的并发调整规则：
@@ -49,7 +49,8 @@ def resolve_perf_mode() -> str:
     try:
         from PyQt5.QtCore import QSettings
         from engine.app_settings import INI_FORMAT, INI_PATH
-        mode = QSettings(INI_PATH, INI_FORMAT).value("perf_mode", "自动")
+        from ui.settings_schema import get_setting   # 延迟导入，避免 engine→ui→engine 循环
+        mode = get_setting(QSettings(INI_PATH, INI_FORMAT), "perf_mode")
         if mode in _PROFILES:
             return mode
     except Exception:

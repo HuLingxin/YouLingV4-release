@@ -3,6 +3,7 @@ from PyQt5.QtCore import QSettings, QObject, QEvent
 from PyQt5.QtWidgets import QComboBox, QAbstractSpinBox, QWidget
 
 from engine.app_settings import INI_FORMAT, INI_PATH
+from ui.settings_schema import get_setting
 
 class _WheelGuard(QObject):
     """拦截滚轮事件：鼠标悬停滚动时不改选择控件（日期/时间/数值/下拉）的值。"""
@@ -45,7 +46,7 @@ def disable_scroll_on_selectors(root):
         disable_selector_wheel(w)
 
 def _font_scale_factor():
-    return QSettings(INI_PATH, INI_FORMAT).value("font_scale", 100, type=int) / 100.0
+    return get_setting(QSettings(INI_PATH, INI_FORMAT), "font_scale") / 100.0
 
 def scaled_size(base: int) -> int:
     return int(base * _font_scale_factor())

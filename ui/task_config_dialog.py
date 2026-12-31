@@ -9,6 +9,7 @@ from PyQt5.QtWidgets import (
 from PyQt5.QtCore import QTime, QThread, pyqtSignal
 from ui.fieldset import FieldsetGroupBox
 from ui.utils import scaled_size, fs, disable_scroll_on_selectors, disable_selector_wheel
+from ui.settings_schema import get_setting
 import threading
 
 
@@ -118,7 +119,7 @@ class TaskConfigDialog(QDialog):
         self._mw._log("[task] dialog closed, task continues in background")
 
     def _style_fieldset(self, grp):
-        is_dark = str(self._s.value("theme", "浅色")) == "深色"
+        is_dark = str(get_setting(self._s, "theme")) == "深色"
         if is_dark:
             border = "#3d444d"; title = "#e6edf3"
         else:

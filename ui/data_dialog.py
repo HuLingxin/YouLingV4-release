@@ -11,6 +11,7 @@ from PyQt5.QtWidgets import (
 )
 from PyQt5.QtCore import QDate, QSettings, pyqtSignal
 from ui.utils import scaled_size, fs, disable_scroll_on_selectors
+from ui.settings_schema import get_setting
 from ui.safe_worker import SafeWorker
 from ui.fieldset import FieldsetGroupBox
 from ui.theme import _tokens as theme_tokens
@@ -329,7 +330,7 @@ class DataDialog(QDialog):
 
     def _theme_colors(self):
         """与主界面主题保持一致的颜色变量（唯一来源：ui.theme._tokens）。"""
-        dark = str(self._s.value("theme", "浅色")) == "深色"
+        dark = str(get_setting(self._s, "theme")) == "深色"
         return theme_tokens.data_dialog_palette(dark)
 
     def _base_qss(self):
@@ -1981,14 +1982,14 @@ class DataDialog(QDialog):
         prefix = '[区间补全] ' if range_mode else '[智能补全] '
         self._dl_log.append(prefix + '数据目录: ' + data_dir)
         self._dl_log.append(prefix + '数据源: ' + ' -> '.join(
-            source_order_for(self._s.value("data_source", "TDX"))))
+            source_order_for(get_setting(self._s, "data_source"))))
 
         self._worker = DownloadWorker(
             data_dir,
             mode='range' if range_mode else 'smart',
             start_date=start,
             end_date=end,
-            source_order=source_order_for(self._s.value("data_source", "TDX")),
+            source_order=source_order_for(get_setting(self._s, "data_source")),
         )
         if getattr(self, "_defer_audit_after_minute", False):
             self._worker.audit_after_minute = True

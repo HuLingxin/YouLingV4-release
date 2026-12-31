@@ -21,6 +21,7 @@ from PyQt5.QtWidgets import (
 
 from engine.turnover_ranking import is_trading_session, PERIOD_SESSIONS
 from engine.app_settings import INI_FORMAT, INI_PATH
+from ui.settings_schema import get_setting
 from ui.nav_table import _NavTable, finish_table_fill
 
 MARKET_HEADERS = ["排名", "代码", "名称", "现价", "涨跌幅%", "区间成交额(亿)",
@@ -68,7 +69,7 @@ class TurnoverView(QWidget):
         self._refresh_started = 0.0
         self._last_refresh_s = 0.0
         self._settings = QSettings(INI_PATH, INI_FORMAT)
-        is_dark = str(self._settings.value("theme", "浅色")) == "深色"
+        is_dark = str(get_setting(self._settings, "theme")) == "深色"
         self._up_color = QColor("#ff6b6b" if is_dark else "#c62828")
         self._down_color = QColor("#69db7c" if is_dark else "#1b5e20")
         self._flat_color = QColor(200, 200, 200) if is_dark else QColor(120, 120, 120)

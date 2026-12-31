@@ -15,6 +15,7 @@ from engine import daily_push
 from ui.nav_table import _NavTable, finish_table_fill
 from ui.safe_worker import SafeWorker
 from ui.utils import disable_selector_wheel, scaled_size
+from ui.settings_schema import get_setting
 
 
 class _BackfillWorker(SafeWorker):
@@ -312,8 +313,8 @@ class DailyPushPanel(QWidget):
             self.host.scanner, self.host.provider, self._base_dir(),
             self._strategies(), self._strategy_map(),
             dates, self.host._build_prefixes(),
-            not self.host._settings.value("inc_st", False, type=bool),
-            not self.host._settings.value("inc_xst", False, type=bool),
+            not get_setting(self.host._settings, "inc_st"),
+            not get_setting(self.host._settings, "inc_xst"),
             on_log=self.host._log)
         worker.sig_progress.connect(self._on_backfill_progress)
         worker.sig_status.connect(self._status.setText)

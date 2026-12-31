@@ -7,11 +7,12 @@ ui.main_window 仍再导出 SettingsDialog，既有调用点与测试无需改�
 """
 import json
 
-from PyQt5.QtCore import Qt, pyqtSignal
+from PyQt5.QtCore import Qt, QSize, pyqtSignal
 from PyQt5.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFormLayout,
     QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox,
     QProgressBar, QPushButton, QScrollArea, QSpinBox, QTabWidget,
+    QListWidget, QListWidgetItem, QStackedWidget,
     QStyledItemDelegate, QTableWidget, QTableWidgetItem, QTextEdit,
     QVBoxLayout, QWidget,
 )
@@ -26,6 +27,7 @@ from ui.fieldset import FieldsetGroupBox
 from ui.safe_worker import SafeWorker
 from ui.theme import _tokens as theme_tokens
 from ui.utils import scaled_size, fs, disable_scroll_on_selectors
+from ui.settings_schema import get_setting
 # 设置页「网络」分组的出口模式下拉：(显示文案, domain/net_egress 的模式值)
 # 四种模式的含义见 domain/net_egress.py 顶部注释；「自动」为默认档。
 _NET_MODE_ITEMS = (
@@ -109,6 +111,57 @@ class _PushTestWorker(SafeWorker):
         self.sig_done.emit({"ok": ok, "total": len(self._tokens)})
 
 
+class _TabsCompat:
+    """兼容层：保留旧 QTabWidget 的最小 API（旧代码/测试用），实际是左侧导航+右侧栈。"""
+
+    def __init__(self, dlg):
+        self._dlg = dlg
+
+    def count(self):
+        return self._dlg._stack.count()
+
+    def tabText(self, i):
+        it = self._dlg._nav_list.item(i)
+        return it.text() if it is not None else ""
+
+    def currentIndex(self):
+        return self._dlg._stack.currentIndex()
+
+    def setCurrentIndex(self, i):
+        if 0 <= i < self.count():
+            self._dlg._nav_list.setCurrentRow(i)
+            self._dlg._stack.setCurrentIndex(i)
+
+    def widget(self, i):
+        return self._dlg._stack.widget(i)
+
+
+class _HintBadge(QPushButton):
+    """标签后的圆形小问号：悬停短说明 tooltip，点击弹完整说明（可选中复制）。"""
+
+    def __init__(self, text, parent=None):
+        super().__init__("?", parent)
+        self._hint_text = str(text or "")
+        self.setFixedSize(scaled_size(16), scaled_size(16))
+        self.setCursor(Qt.WhatsThisCursor)
+        self.setFocusPolicy(Qt.TabFocus)
+        self.setAccessibleName("设置说明")
+        self.setAccessibleDescription(self._hint_text)
+        self.setStyleSheet(
+            "QPushButton { padding: 0; border: 1px solid #8b949e; border-radius: 8px; "
+            "color: #9aa4af; font-size: 11px; background: transparent; }"
+            "QPushButton:hover { border-color: #58a6ff; color: #58a6ff; }")
+        # QToolTip 不会自动换行：按 32 字折一下，避免一长条
+        tip = "\n".join(self._hint_text[i:i + 32]
+                         for i in range(0, len(self._hint_text), 32))
+        self.setToolTip(tip)
+        self.clicked.connect(self._show_full)
+
+    def _show_full(self):
+        if self._hint_text:
+            QMessageBox.information(self.window(), "设置说明", self._hint_text)
+
+
 class SettingsDialog(QDialog):
     """分类设置弹窗 — QTabWidget 六大标签页。"""
 
@@ -119,8 +172,11 @@ class SettingsDialog(QDialog):
         self._initial_tab = str(initial_tab or "")
         # 旧标签名兼容（改名后旧调用/旧代码仍能跳到对应页）
         self._initial_tab = {
-            "更新": "启动与更新", "数据源与性能": "数据源", "选股范围": "选股与策略",
-            "策略参数": "选股与策略", "K线图表": "显示", "外观": "显示", "推送通知": "推送",
+            "更新": "更新", "启动与更新": "更新", "启动": "通用",
+            "数据源": "通用", "数据源与性能": "通用", "数据与网络": "通用",
+            "选股范围": "选股", "策略参数": "选股", "选股与策略": "选股",
+            "K线图表": "通用", "外观": "通用", "显示": "通用", "外观与图表": "通用",
+            "推送通知": "通知", "推送": "通知",
         }.get(self._initial_tab, self._initial_tab)
         self.setWindowTitle("设置")
         self._restore_dialog_size()
@@ -133,6 +189,11 @@ class SettingsDialog(QDialog):
                     break
         self._load()
         self._after_load_dirty_state()
+        self._refresh_setting_badges()
+        try:
+            main_window.sig_detect_finished.connect(self._refresh_setting_badges)
+        except Exception:
+            pass
         main_window._update_dialog = self
         self.finished.connect(lambda _result: self._save_dialog_size())
         self.finished.connect(lambda _result: setattr(main_window, "_update_dialog", None))
@@ -144,8 +205,8 @@ class SettingsDialog(QDialog):
             return
         prefixes = self._build_prefixes()
         self.scheduler.set_prefixes(prefixes)
-        exclude_st = not self._settings.value("inc_st", False, type=bool)
-        exclude_xst = not self._settings.value("inc_xst", False, type=bool)
+        exclude_st = not get_setting(self._settings, "inc_st")
+        exclude_xst = not get_setting(self._settings, "inc_xst")
         self.scheduler.set_st_filter(exclude_st, exclude_xst)
         # 同步每个任务的策略
         for task_id in ["data_sync", "post_market", "intraday_scan", "intraday_push"]:
@@ -158,37 +219,151 @@ class SettingsDialog(QDialog):
 
     def _tokens_now(self):
         """当前主题的语义色表。"""
-        return theme_tokens.palette(self._s.value("theme", "浅色") == "深色")
+        return theme_tokens.palette(get_setting(self._s, "theme") == "深色")
 
     def _new_group(self, title):
         """新建字段集分组并登记，供 _style_settings_groups 统一描色。"""
-        grp = FieldsetGroupBox(title)
+        grp = FieldsetGroupBox(title, compact=True, flat=True)
         self._groups.append(grp)
         return grp
 
     def _page_layout(self, page):
         """标签页统一内边距与行距；内容随后由 _add_scroll_tab 包进滚动区。"""
         lay = QVBoxLayout(page)
-        m = scaled_size(theme_tokens.SPACE["lg"])
+        m = scaled_size(theme_tokens.SPACE["md"])
         lay.setContentsMargins(m, m, m, m)
-        lay.setSpacing(scaled_size(theme_tokens.SPACE["md"]))
+        lay.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
         return lay
 
     def _add_scroll_tab(self, page, title):
-        """加标签页：内容外套滚动区，窗口矮 / 字体放大时不再裁切。"""
+        """加一页：左侧文字导航 + 右侧 QStackedWidget(滚动区)；附一句话说明+本地状态徽章。"""
         sa = QScrollArea()
         sa.setWidgetResizable(True)
         sa.setFrameShape(QFrame.NoFrame)
         sa.setWidget(page)
         sa.setStyleSheet("QScrollArea { background: transparent; border: none; }")
-        self._tabs.addTab(sa, title)
+        self._stack.addWidget(sa)
+        _it = QListWidgetItem(title)
+        _it.setSizeHint(QSize(0, scaled_size(40)))
+        self._nav_list.addItem(_it)
+        self._add_page_header(page, title)
+
+    def _on_settings_nav_changed(self, idx):
+        if idx is not None and idx >= 0:
+            self._stack.setCurrentIndex(idx)
+
+    def _add_page_header(self, page, title):
+        """页首：一句话说明 + 本地状态徽章（只读本机状态，不联网）。"""
+        lay = page.layout()
+        if lay is None:
+            return
+        row = QHBoxLayout()
+        left = QVBoxLayout()
+        left.setSpacing(scaled_size(theme_tokens.SPACE["xs"]))
+        ttl = QLabel(title)
+        ttl.setStyleSheet(f"font-size:{fs(20)}px; font-weight:bold; color:{self._tokens_now()['text']};")
+        ttl.setToolTip(self._PAGE_DESC.get(title, ""))
+        left.addWidget(ttl)
+        left.addStretch(0)
+        row.addLayout(left, 1)
+        badge = QLabel("")
+        badge.setObjectName("settingsPageBadge")
+        badge.setAlignment(Qt.AlignRight | Qt.AlignTop)
+        try:
+            _tp = self._tokens_now()
+            badge.setStyleSheet(
+                f"padding: 2px 10px; border: 1px solid {_tp['border']}; border-radius: 10px; "
+                f"background: {_tp['surface']}; color: {_tp['text_muted']}; font-size: {fs(12)}px;")
+        except Exception:
+            pass
+        row.addWidget(badge)
+        lay.insertLayout(0, row)
+        self._page_badges[title] = badge
+        badge.setVisible(False)   # 右上角描边胶囊太突兀：状态改回行内显示（P 后续）
+
+    _PAGE_DESC = {
+        "数据源": "选数据从哪来、用哪个数据引擎；改完点「保存」生效。",
+        "选股与策略": "选股范围和各策略的参数；参数改动从下一次扫描起生效。",
+        "显示": "字体、主题、复权与 K 线图的显示选项，只影响本机显示。",
+        "推送": "推送渠道、Token 与 K 线图附件的设置。",
+        "启动与更新": "开机启动、窗口行为与程序版本更新。",
+        "通用": "开机启动与窗口行为。",
+        "数据与网络": "行情数据从哪里来、数据源 Key 与网络出口。",
+        "选股": "选股范围与策略参数。",
+        "外观与图表": "主题、字体与 K 线图显示。",
+        "通知": "推送渠道与 K 线图附件。",
+        "更新": "版本信息与程序更新。",
+    }
+
+    def _settings_page_badge_text(self, title):
+        try:
+            if title == "通用":
+                ds = get_setting(self._s, "data_source")
+                at = getattr(self._mw, "_src_detect_done_at", None)
+                tt = at.strftime("%H:%M") if at is not None else "—"
+                return f"当前 {ds} · 最近检测 {tt}"
+            if title == "数据与网络":
+                ds = get_setting(self._s, "data_source")
+                at = getattr(self._mw, "_src_detect_done_at", None)
+                tt = at.strftime("%H:%M") if at is not None else "—"
+                return f"当前 {ds} · 最近检测 {tt}"
+            if title == "外观与图表":
+                return (f"主题 {get_setting(self._s, 'theme')} · "
+                        f"字体 {get_setting(self._s, 'font_scale')}%")
+            if title == "选股":
+                n = sum(1 for k in ("inc_sh", "inc_sz", "inc_cy", "inc_kc", "inc_st", "inc_xst")
+                        if get_setting(self._s, k))
+                return f"已选 {n} 个板块范围"
+            if title == "通知":
+                on = get_setting(self._s, "push_image_enabled")
+                return f"K线图附件 {'开' if on else '关'}"
+            if title == "更新":
+                return f"当前版本 {APP_VERSION}"
+        except Exception:
+            return ""
+        return ""
+
+    def _refresh_setting_badges(self, *_args):
+        for title, lbl in getattr(self, "_page_badges", {}).items():
+            try:
+                lbl.setText(self._settings_page_badge_text(title))
+            except Exception:
+                pass
+
+    _ROW_HINTS = {
+        "TDX路径": "本地通达信日线数据所在目录。换机器或移动目录后请重新选择。",
+        "数据引擎": "行情/日线读取的数据源；默认 Eltdx（旧版 TDX 通道已弃用，会自动迁移）。",
+        "性能模式": "下载/维护的并发档位；「自动」按 CPU 核数选低/中/高。",
+        "出口模式": "联网时走哪条网络出口：自动 / 直连 / 跟随系统代理 / 自定义代理。",
+        "代理地址": "仅在「出口模式 = 自定义代理」时生效，例如 http://127.0.0.1:7890",
+        "字体缩放": "界面字体的缩放百分比，保存后立即生效。",
+        "主题颜色": "浅色 / 深色界面配色，保存后立即生效。",
+        "复权模式": "K 线与扫描使用的复权方式：前复权 / 后复权 / 不复权。",
+        "显示根数": "K 线图一次显示多少根：数字、「全部」或留空 = 默认。",
+        "启动方式": "开机自启动后：最小化到托盘，或直接显示主窗口。",
+        "更新令牌": "只读的 GitHub 更新令牌，用来检查公开仓最新版本；可留空。",
+    }
+
+    def _hint_label(self, text, hint=None):
+        """标签 + 标签后的圆形 ? 角标（放在控件前面）。"""
+        key = str(text).strip().rstrip(":：")
+        h = hint if hint is not None else self._ROW_HINTS.get(key, "")
+        box = QWidget()
+        hb = QHBoxLayout(box)
+        hb.setContentsMargins(0, 0, 0, 0)
+        hb.setSpacing(scaled_size(theme_tokens.SPACE["xs"]))
+        hb.addWidget(QLabel(text))
+        if h:
+            hb.addWidget(_HintBadge(h))
+        hb.addStretch(1)
+        return box
 
     def _form(self):
         """分组内表单：行距 8、标签列距 16，与数据维护页一致。"""
         form = QFormLayout()
         form.setContentsMargins(0, 0, 0, 0)
-        form.setHorizontalSpacing(scaled_size(theme_tokens.SPACE["lg"]))
-        form.setVerticalSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        form.setHorizontalSpacing(scaled_size(theme_tokens.SPACE["md"]))
+        form.setVerticalSpacing(scaled_size(theme_tokens.SPACE["xs"]))
         return form
 
     def _dialog_btn_qss(self, primary=False):
@@ -238,8 +413,28 @@ class SettingsDialog(QDialog):
         self._search_info.setVisible(False)
         self._search_info.setWordWrap(True)
         main_lay.addWidget(self._search_info)
-        self._tabs = QTabWidget()
-        main_lay.addWidget(self._tabs)
+        # P1-B：左侧文字导航 + 右侧 QStackedWidget（不再 QTabWidget）
+        self._page_badges = {}
+        nav_body = QHBoxLayout()
+        nav_body.setSpacing(scaled_size(theme_tokens.SPACE["md"]))
+        self._nav_list = QListWidget()
+        self._nav_list.setObjectName("settingsNavList")
+        self._nav_list.setFixedWidth(scaled_size(160))
+        self._nav_list.setFocusPolicy(Qt.NoFocus)
+        self._nav_list.currentRowChanged.connect(self._on_settings_nav_changed)
+        _ntp = self._tokens_now()
+        self._nav_list.setStyleSheet(
+            f"QListWidget {{ background: transparent; border: none; font-size: {fs(16)}px; outline: 0; }}"
+            f"QListWidget::item {{ padding: 8px 14px; border-left: 3px solid transparent; color: {_ntp['text']}; }}"
+            f"QListWidget::item:hover {{ background: {_ntp['hover']}; }}"
+            f"QListWidget::item:selected {{ background: {_ntp['surface_raised']}; color: {_ntp['primary']}; "
+            f"border-left: 3px solid {_ntp['primary']}; font-weight: bold; }}"
+        )
+        nav_body.addWidget(self._nav_list)
+        self._stack = QStackedWidget()
+        nav_body.addWidget(self._stack, 1)
+        main_lay.addLayout(nav_body, 1)
+        self._tabs = _TabsCompat(self)
 
         # --- Tab1: 数据源与性能 ---
         tab1 = QWidget()
@@ -256,12 +451,12 @@ class SettingsDialog(QDialog):
         row1.setSpacing(scaled_size(theme_tokens.SPACE["sm"]))
         row1.addWidget(self._tdx_path_edit)
         row1.addWidget(browse_btn)
-        conn_form.addRow("TDX路径:", row1)
+        conn_form.addRow(self._hint_label("TDX路径:"), row1)
 
         self._ds_combo = QComboBox()
         self._ds_combo.addItems(["Eltdx", "TDX"])
         self._ds_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_combo"]))
-        conn_form.addRow("数据引擎:", self._ds_combo)
+        conn_form.addRow(self._hint_label("数据引擎:"), self._ds_combo)
         self._conn_test_btn = QPushButton("测试数据源连接")
         self._conn_test_btn.setStyleSheet(self._dialog_btn_qss())
         self._conn_test_btn.setToolTip(
@@ -341,6 +536,11 @@ class SettingsDialog(QDialog):
             "⑤ 详细文档见 https://fuyao.aicubes.cn/docs/quickstart 。"
             "配好后总览 Top5 概念盘中每 2 分钟自动刷新。")
         ds_hint.setWordWrap(True)
+        ds_hint.setVisible(False)
+        try:
+            self._ds_key_group.layout().insertWidget(0, self._hint_label("数据源 Key", ds_hint.text()))
+        except Exception:
+            pass
         ds_hint.setStyleSheet(
             f"color: {self._tokens_now()['text_muted']}; "
             f"font-size: {fs(theme_tokens.FONT['sm'])}px;")
@@ -353,7 +553,7 @@ class SettingsDialog(QDialog):
         self._perf_combo.addItems(["自动", "低", "中", "高"])
         self._perf_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_combo"]))
         self._perf_combo.setToolTip("自动按 CPU 档位选择；低/中/高对应不同下载并发上限")
-        perf_form.addRow("性能模式:", self._perf_combo)
+        perf_form.addRow(self._hint_label("性能模式:"), self._perf_combo)
         self._perf_group.layout().addLayout(perf_form)
         t1.addWidget(self._perf_group)
 
@@ -373,13 +573,13 @@ class SettingsDialog(QDialog):
             "跟随系统代理：与旧版本行为一致（可一键回退）。\n"
             "自定义代理：只用下面填写的地址。")
         self._net_mode_combo.currentIndexChanged.connect(self._on_net_mode_changed)
-        net_form.addRow("出口模式:", self._net_mode_combo)
+        net_form.addRow(self._hint_label("出口模式:"), self._net_mode_combo)
 
         self._net_proxy_edit = QLineEdit()
         self._net_proxy_edit.setPlaceholderText("http://127.0.0.1:7890")
         self._net_proxy_edit.setToolTip(
             "仅「自定义代理」使用；可带用户名密码，日志里会自动打码隐藏。")
-        net_form.addRow("代理地址:", self._net_proxy_edit)
+        net_form.addRow(self._hint_label("代理地址:"), self._net_proxy_edit)
 
         self._net_status_label = QLabel("当前出口：未知")
         self._net_status_label.setWordWrap(True)
@@ -408,8 +608,8 @@ class SettingsDialog(QDialog):
         t2 = self._page_layout(tab2)
         self._board_group = self._new_group("板块范围")
         board_grid = QGridLayout()
-        board_grid.setHorizontalSpacing(scaled_size(theme_tokens.SPACE["md"]))
-        board_grid.setVerticalSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        board_grid.setHorizontalSpacing(scaled_size(theme_tokens.SPACE["sm"]))
+        board_grid.setVerticalSpacing(scaled_size(theme_tokens.SPACE["xs"]))
         self._chk_sh  = QCheckBox("沪市 60")
         self._chk_sz  = QCheckBox("深市 00")
         self._chk_cy  = QCheckBox("创业 30")
@@ -447,11 +647,11 @@ class SettingsDialog(QDialog):
         self._font_scale_spin.setSuffix("%")
         self._font_scale_spin.setSingleStep(5)
         self._font_scale_spin.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_num"]))
-        ft.addRow("字体缩放:", self._font_scale_spin)
+        ft.addRow(self._hint_label("字体缩放:"), self._font_scale_spin)
         self._theme_combo = QComboBox()
         self._theme_combo.addItems(["浅色", "深色"])
         self._theme_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_narrow"]))
-        ft.addRow("主题颜色:", self._theme_combo)
+        ft.addRow(self._hint_label("主题颜色:"), self._theme_combo)
         self._look_group.layout().addLayout(ft)
         t_kline.addWidget(self._look_group)
 
@@ -480,7 +680,7 @@ class SettingsDialog(QDialog):
         self._adj_combo = QComboBox()
         self._adj_combo.addItems(["前复权", "后复权", "不复权"])
         self._adj_combo.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_narrow"]))
-        adj_form.addRow("复权模式:", self._adj_combo)
+        adj_form.addRow(self._hint_label("复权模式:"), self._adj_combo)
         self._kline_show_group.layout().addLayout(adj_form)
 
         self._chk_mp = QCheckBox("显示中点连线 (MP)")
@@ -495,7 +695,7 @@ class SettingsDialog(QDialog):
         self._kline_bars_combo.setToolTip(
             "打开 K 线时显示最近多少根日线（最多 800 根）；"
             "选「默认」则沿用上次缩放，也可随时手动拖动缩放")
-        bars_form.addRow("显示根数:", self._kline_bars_combo)
+        bars_form.addRow(self._hint_label("显示根数:"), self._kline_bars_combo)
         self._kline_show_group.layout().addLayout(bars_form)
         t_kline.addWidget(self._kline_show_group)
         t_kline.addStretch()
@@ -597,7 +797,7 @@ class SettingsDialog(QDialog):
         self._boot_group.setExclusive(True)
         self._boot_group.addButton(self._boot_min_check)
         self._boot_group.addButton(self._boot_max_check)
-        startup_form.addRow("启动方式:", boot_row)
+        startup_form.addRow(self._hint_label("启动方式:"), boot_row)
         self._startup_group.layout().addLayout(startup_form)
         t_update.addWidget(self._startup_group)
 
@@ -613,7 +813,7 @@ class SettingsDialog(QDialog):
             "只读、仅授权发布仓的细粒度令牌，保存在 data/settings.ini，不要外传")
         self._update_token_edit.setMaximumWidth(scaled_size(theme_tokens.SIZE["field_combo"]))
         self._update_token_edit.setEchoMode(QLineEdit.Password)
-        update_form.addRow("更新令牌:", self._update_token_edit)
+        update_form.addRow(self._hint_label("更新令牌:"), self._update_token_edit)
         self._update_group.layout().addLayout(update_form)
         t_update.addWidget(self._update_group)
 
@@ -656,6 +856,8 @@ class SettingsDialog(QDialog):
         t_update.addWidget(self._update_log, 1)
         self._add_scroll_tab(tab_update, "启动与更新")
 
+        # 构建时按旧 5 页搭的 13 个功能组 → 重排为 6 页 DSH 式清单
+        self._rebuild_settings_pages()
         # --- 底部按钮 ---
         self._style_settings_groups()
         btn_row = QHBoxLayout()
@@ -708,13 +910,57 @@ class SettingsDialog(QDialog):
         if running:
             self._update_prog.setMaximum(0)
 
+    def _rebuild_settings_pages(self):
+        """按任务方向把 13 个功能组重新组织为 6 页（通用/数据与网络/选股/外观与图表/通知/更新）。"""
+        pages = [
+            ("通用", [self._startup_group, self._conn_group, self._ds_key_group,
+                      self._perf_group, self._net_group, self._look_group,
+                      self._ma_group, self._kline_show_group]),
+            ("选股", [self._board_group, self._param_group]),
+            ("通知", [self._channel_group, self._push_img_group]),
+            ("更新", [self._update_group]),
+        ]
+        built = []
+        for title, groups in pages:
+            page = QWidget()
+            lay = self._page_layout(page)
+            for grp in groups:
+                if grp is not getattr(self, "_ds_key_group", None):   # 该组已有带 ? 的标题行
+                    _sec = QLabel(getattr(grp, "_title", "") or "")
+                    _sec.setStyleSheet(f"font-size:{fs(14)}px; font-weight:bold; color:{self._tokens_now()['text']}; margin-top:6px;")
+                    lay.addWidget(_sec)
+                lay.addWidget(grp)
+            lay.addStretch(1)
+            built.append((page, title))
+        self._page_badges = {}
+        while self._stack.count():
+            _old = self._stack.widget(0)
+            self._stack.removeWidget(_old)
+            _old.deleteLater()
+        self._nav_list.blockSignals(True)
+        self._nav_list.clear()
+        self._nav_list.blockSignals(False)
+        for page, title in built:
+            self._add_scroll_tab(page, title)
+        try:
+            self._nav_list.setCurrentRow(0)
+            self._stack.setCurrentIndex(0)
+            self._tabs.setCurrentIndex(0)
+        except Exception:
+            pass
+
     def _style_settings_groups(self):
         """所有字段集分组统一按 token 描色/定字号（与数据维护页同一档）。"""
         tp = self._tokens_now()
         for group in getattr(self, "_groups", []):
-            group.set_border_color(tp["border"])
+            if getattr(group, "_flat", False):
+                from PyQt5.QtGui import QColor
+                group.set_border_color(QColor(0, 0, 0, 0))
+                group.set_background_color(None)
+            else:
+                group.set_border_color(tp["border"])
+                group.set_background_color(tp["canvas"])
             group.set_title_color(tp["text"])
-            group.set_background_color(tp["canvas"])
             group.set_title_font_size(fs(theme_tokens.FONT["title"]))
             group.set_content_font_size(fs(theme_tokens.FONT["base"]))
 
@@ -1085,7 +1331,7 @@ class SettingsDialog(QDialog):
         self._update_token_edit.setText(self._s.value("update/token", ""))
         # 开机自启动：以注册表真实状态为准（用户可能手动删过启动项），不依赖 INI 里的缓存值
         autostart_ok = autostart.is_supported()
-        boot_min = bool(self._s.value("startup/minimized", False, type=bool))
+        boot_min = bool(get_setting(self._s, "startup/minimized"))
         self._autostart_check.setChecked(autostart.is_enabled() if autostart_ok else False)
         self._autostart_check.setEnabled(autostart_ok)
         if not autostart_ok:
@@ -1095,7 +1341,7 @@ class SettingsDialog(QDialog):
                 "已开启。当前启动项：\n" + autostart.command_for(ROOT_DIR, boot_min))
         self._boot_min_check.setChecked(boot_min)
         self._boot_max_check.setChecked(not boot_min)
-        ds = self._s.value("data_source", "Eltdx")
+        ds = get_setting(self._s, "data_source")
         if ds in ("MiniQmt", "PyTdx", "Mootdx"):
             ds = "Eltdx"
             self._s.setValue("data_source", ds)
@@ -1104,7 +1350,7 @@ class SettingsDialog(QDialog):
         elif ds not in ("Eltdx", "TDX"):
             self._ds_combo.setCurrentIndex(0)
 
-        perf = self._s.value("perf_mode", "自动")
+        perf = get_setting(self._s, "perf_mode")
         pidx = self._perf_combo.findText(perf)
         if pidx >= 0: self._perf_combo.setCurrentIndex(pidx)
 
@@ -1117,19 +1363,19 @@ class SettingsDialog(QDialog):
         self._on_net_mode_changed()
         self._refresh_net_status()
 
-        adj = self._s.value("adj_mode", "前复权")
+        adj = get_setting(self._s, "adj_mode")
         idx = self._adj_combo.findText(adj)
         if idx >= 0: self._adj_combo.setCurrentIndex(idx)
 
-        self._chk_sh.setChecked(self._s.value("inc_sh", True, type=bool))
-        self._chk_sz.setChecked(self._s.value("inc_sz", True, type=bool))
-        self._chk_cy.setChecked(self._s.value("inc_cy", True, type=bool))
-        self._chk_kc.setChecked(self._s.value("inc_kc", False, type=bool))
-        self._chk_st.setChecked(self._s.value("inc_st", False, type=bool))
-        self._chk_xst.setChecked(self._s.value("inc_xst", False, type=bool))
+        self._chk_sh.setChecked(get_setting(self._s, "inc_sh"))
+        self._chk_sz.setChecked(get_setting(self._s, "inc_sz"))
+        self._chk_cy.setChecked(get_setting(self._s, "inc_cy"))
+        self._chk_kc.setChecked(get_setting(self._s, "inc_kc"))
+        self._chk_st.setChecked(get_setting(self._s, "inc_st"))
+        self._chk_xst.setChecked(get_setting(self._s, "inc_xst"))
 
-        self._chk_ma.setChecked(self._s.value("ma_enabled", True, type=bool))
-        ma_str = self._s.value("ma_periods", "5,10,20,60") or "5,10,20,60"
+        self._chk_ma.setChecked(get_setting(self._s, "ma_enabled"))
+        ma_str = get_setting(self._s, "ma_periods") or "5,10,20,60"
         try:
             ma_values = {int(x.strip()) for x in ma_str.split(",") if x.strip()}
         except Exception:
@@ -1140,8 +1386,8 @@ class SettingsDialog(QDialog):
         self._chk_ma10.setChecked(10 in ma_values)
         self._chk_ma20.setChecked(20 in ma_values)
         self._chk_ma60.setChecked(60 in ma_values)
-        self._chk_mp.setChecked(self._s.value("mp_enabled", True, type=bool))
-        bars = str(self._s.value("kline_view_bars", "") or "").strip()
+        self._chk_mp.setChecked(get_setting(self._s, "mp_enabled"))
+        bars = str(get_setting(self._s, "kline_view_bars") or "").strip()
         bi = self._kline_bars_combo.findText(bars)
         self._kline_bars_combo.setCurrentIndex(bi if bi >= 0 else 0)
 
@@ -1165,13 +1411,13 @@ class SettingsDialog(QDialog):
 
         self._load_datasource_keys()   # 【特殊备注：可回滚·概念追踪】
 
-        fs = self._s.value("font_scale", 100, type=int)
+        fs = get_setting(self._s, "font_scale")
         self._font_scale_spin.setValue(fs)
 
-        self._chk_push_image.setChecked(self._s.value("push_image_enabled", True, type=bool))
+        self._chk_push_image.setChecked(get_setting(self._s, "push_image_enabled"))
         self._push_secret_edit.setText(self._s.value("pushplus_image_secret", "") or "")
 
-        theme = self._s.value("theme", "浅色")
+        theme = get_setting(self._s, "theme")
         ti = self._theme_combo.findText(theme)
         if ti >= 0: self._theme_combo.setCurrentIndex(ti)
 

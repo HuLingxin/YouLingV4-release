@@ -8,6 +8,7 @@ from PyQt5.QtWidgets import QWidget, QVBoxLayout, QLabel, QSizePolicy
 from PyQt5.QtCore import Qt, QPointF, QLineF, QRectF, QTimer, QSettings, pyqtSignal
 from PyQt5.QtGui import QPainter, QPicture, QPen, QColor, QBrush, QFont
 from ui.utils import scaled_size, fs
+from ui.settings_schema import get_setting
 from engine.app_settings import INI_FORMAT, INI_PATH
 import pyqtgraph as pg
 from pyqtgraph import QtCore as pgQtCore
@@ -432,8 +433,8 @@ class KLineWidget(QWidget):
             if band is None:
                 band = pg.LinearRegionItem(
                     values=(xi - 0.45, xi + 0.45), orientation="vertical",
-                    movable=False, brush=pg.mkBrush(88, 166, 255, 40),
-                    pen=pg.mkPen(None))
+                    movable=False, brush=pg.mkBrush(255, 193, 7, 80),
+                    pen=pg.mkPen((255, 193, 7, 220), width=1))
                 band.setZValue(-6)
                 self._plot_k.addItem(band, ignoreBounds=True)
                 self._focus_band = band
@@ -585,9 +586,9 @@ class KLineWidget(QWidget):
             self._plot_vol.setYRange(0, max_vol * 1.15, padding=0)
 
         # draw MA + MP lines
-        ma_enabled = self._settings.value("ma_enabled", True, type=bool)
-        mp_enabled = self._settings.value("mp_enabled", True, type=bool)
-        ma_str = self._settings.value("ma_periods", "5,10,20,60") or "5,10,20,60"
+        ma_enabled = get_setting(self._settings, "ma_enabled")
+        mp_enabled = get_setting(self._settings, "mp_enabled")
+        ma_str = get_setting(self._settings, "ma_periods") or "5,10,20,60"
         try:
             periods = [int(x.strip()) for x in ma_str.split(",") if x.strip()]
         except Exception:
@@ -701,9 +702,9 @@ class KLineWidget(QWidget):
 
     def _update_ma_mp(self, df):
         """增量更新均线与中点线，不触碰蜡烛和成交量对象。"""
-        ma_enabled = self._settings.value("ma_enabled", True, type=bool)
-        mp_enabled = self._settings.value("mp_enabled", True, type=bool)
-        ma_str = self._settings.value("ma_periods", "5,10,20,60") or "5,10,20,60"
+        ma_enabled = get_setting(self._settings, "ma_enabled")
+        mp_enabled = get_setting(self._settings, "mp_enabled")
+        ma_str = get_setting(self._settings, "ma_periods") or "5,10,20,60"
         try:
             periods = [int(x.strip()) for x in ma_str.split(",") if x.strip()]
         except Exception:
@@ -851,7 +852,7 @@ class KLineWidget(QWidget):
 
     def _view_bars_setting(self):
         """「显示根数」设置：返回要显示的根数；0=全部；None=沿用上次缩放（默认行为）。"""
-        raw = str(self._settings.value("kline_view_bars", "") or "").strip()
+        raw = str(get_setting(self._settings, "kline_view_bars") or "").strip()
         if not raw or raw == "默认":
             return None
         if raw == "全部":

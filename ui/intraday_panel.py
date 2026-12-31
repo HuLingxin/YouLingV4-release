@@ -56,10 +56,12 @@ class _WheelStepFilter(QObject):
                     delta = 0
             if delta:
                 self._acc += delta
-                while abs(self._acc) >= self._STEP_UNIT:
+                # 一次滚轮事件最多换一天：部分鼠标/驱动一格会发 240 甚至更多，
+                # 以前按 120 累计 while 会一次走 2 天；这里满一格就发一次并清零。
+                if abs(self._acc) >= self._STEP_UNIT:
                     # 向下滚(负) = 后一天，向上滚(正) = 前一天
                     forward = self._acc < 0
-                    self._acc += self._STEP_UNIT if forward else -self._STEP_UNIT
+                    self._acc = 0
                     self.sig_step.emit(1 if forward else -1)
             return True
         return super().eventFilter(obj, event)

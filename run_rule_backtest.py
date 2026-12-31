@@ -14,6 +14,7 @@ from PyQt5.QtWidgets import QApplication, QMessageBox
 
 from config import STRATEGY_DIR
 from engine.app_settings import INI_FORMAT, INI_PATH
+from ui.settings_schema import get_setting
 from data import TdxProvider, MootdxProvider, PyTdxProvider
 from engine.scanner import Scanner
 from engine.strategy_manager import StrategyManager
@@ -31,11 +32,11 @@ class BacktestHost:
         self.scanner = Scanner(self.provider, adj_mode=self._scanner_adj_mode())
 
     def _scanner_adj_mode(self):
-        adj = self._settings.value("adj_mode", "前复权")
+        adj = get_setting(self._settings, "adj_mode")
         return {"前复权": "qfq", "后复权": "hfq", "不复权": "none"}.get(adj, "qfq")
 
     def _init_provider(self):
-        ds = self._settings.value("data_source", "TDX")
+        ds = get_setting(self._settings, "data_source")
         tdx_path = str(self._settings.value("tdx_path", "") or "")
         if ds == "Mootdx":
             self.provider = MootdxProvider(tdx_path)
