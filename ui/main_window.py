@@ -7679,7 +7679,12 @@ class MainWindow(QMainWindow):
         except Exception:
             day = None
         snap = pick_concept_payload(intraday, day)
-        boards = (snap or {}).get("boards") or []
+        # 新快照结构：rows 才是板块明细列表（boards 是计数 int）；旧定稿可能用 boards 列表
+        boards = (snap or {}).get("rows")
+        if not isinstance(boards, (list, tuple)):
+            boards = (snap or {}).get("boards")
+        if not isinstance(boards, (list, tuple)):
+            boards = []
         return concept_top5(boards)
 
     def _log(self, msg):
