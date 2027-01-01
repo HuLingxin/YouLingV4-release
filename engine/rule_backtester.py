@@ -9,7 +9,7 @@ from datetime import timedelta
 from domain.calendar import next_trade_day
 from domain.calendar import is_trade_day
 from domain import limit_price as limit_price_mod
-from engine.history_archive import load_day
+from engine.history_archive import load_analysis_meta, load_day
 
 
 @dataclass
@@ -38,6 +38,7 @@ class RuleBacktestResult:
     summary: dict = field(default_factory=dict)
     equity_curve: list = field(default_factory=list)
     verdict: dict = field(default_factory=dict)
+    cancelled: bool = False
 
     def __post_init__(self):
         if not self.equity_curve:
@@ -230,15 +231,28 @@ def simulate_trade(df, row, capital, fee_config,
 
 
 class RuleBacktester:
-    def __init__(self, provider, scanner, base_dir):
+    def __init__(self, provider, scanner, base_dir, strategy_hash=""):
         self.provider = provider
         self.scanner = scanner
         self.base_dir = base_dir
+        # 调用方传入当前策略指纹时，只有 hash 一致且已覆盖目标日期的分析归档
+        # 才可直接复用；否则忽略缓存重新扫描，避免混入旧策略口径的结果。
+        self.strategy_hash = str(strategy_hash or "")
+
+    def _archive_valid(self, strategy, date_str, meta):
+        if not self.strategy_hash:
+            return True
+        if str(meta.get("strategy_hash") or "") != self.strategy_hash:
+            return False
+        data_date = str(meta.get("data_date") or "")
+        return not data_date or data_date >= str(date_str)
 
     def _get_signals(self, strategy, date_str):
         records = load_day(self.base_dir, strategy.name, date_str)
         real = [r for r in records if isinstance(r, dict) and r.get("code")]
-        if real:
+        if real and self._archive_valid(
+                strategy, date_str,
+                load_analysis_meta(self.base_dir, strategy.name, date_str)):
             return real
         signals = self.scanner.run(
             target_date=date_str, strategy=strategy, with_realtime=False
@@ -269,16 +283,23 @@ class RuleBacktester:
 
         for i, date_str in enumerate(dates):
             if cancel_event is not None and cancel_event.is_set():
+                result.cancelled = True
                 break
             signals = self._get_signals(strategy, date_str)
             if not signals:
                 continue
+            # 回测不能只取“最近 800 根”：当回测起点早于本地最近约 3 年时，
+            # 信号日会落在窗口之外并被静默跳过。max_bars=0 表示读取该股全部
+            # 日线；后续按日期定位，仍不会把信号日之后的数据用于排名。
             kline_by_code = {
-                s["code"]: self.provider.get_kline(s["code"], 800, adjust="qfq")
+                s["code"]: self.provider.get_kline(s["code"], 0, adjust="qfq")
                 for s in signals
             }
             ranked = rank_signals(signals, kline_by_code, rng)
             for row in ranked:
+                if cancel_event is not None and cancel_event.is_set():
+                    result.cancelled = True
+                    break
                 sig = row["signal"]
                 df = kline_by_code.get(sig["code"])
                 trade = simulate_trade(
@@ -292,6 +313,8 @@ class RuleBacktester:
                 result.trades.append(trade)
                 equity *= (1.0 + trade.net_return_pct / 100.0)
                 result.equity_curve.append((trade.sell_date, round(equity, 2)))
+                break
+            if result.cancelled:
                 break
             if progress_callback:
                 progress_callback(i + 1, len(dates), date_str)
@@ -312,7 +335,8 @@ def build_summary(result):
     if not trades:
         return {"total": 0, "wins": 0, "losses": 0, "win_rate": None,
                 "avg_return_pct": None, "total_return_pct": 0.0,
-                "max_drawdown_pct": 0.0, "max_consecutive_losses": 0}
+                "max_drawdown_pct": 0.0, "max_consecutive_losses": 0,
+                "cancelled": bool(getattr(result, "cancelled", False))}
     wins = sum(1 for t in trades if (t.net_return_pct or 0) > 0)
     losses = sum(1 for t in trades if (t.net_return_pct or 0) <= 0)
     avg = sum(t.net_return_pct for t in trades) / len(trades)
@@ -338,10 +362,14 @@ def build_summary(result):
             (result.equity_curve[-1][1] / result.capital - 1.0) * 100.0, 4),
         "max_drawdown_pct": round(max_dd, 4),
         "max_consecutive_losses": max_consecutive,
+        "cancelled": bool(getattr(result, "cancelled", False)),
     }
 
 
 def build_verdict(result, thresholds):
+    if getattr(result, "cancelled", False):
+        return {"passed": False, "thresholds": dict(thresholds),
+                "incomplete": True}
     s = result.summary
     passed = (
         s["total"] >= thresholds["min_samples"]

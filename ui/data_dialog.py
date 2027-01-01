@@ -1748,6 +1748,29 @@ class DataDialog(QDialog):
         minute_btn_row.addStretch()
         lay.addLayout(minute_btn_row)
 
+        # 临时 NewTruView（Tushare 兼容接口）补更早 1 分钟。Token 只保存于本次输入框
+        # 与 worker 内存：不写 settings、不写日志；点击开始后会清空输入框。
+        ts_row = QHBoxLayout()
+        ts_row.setSpacing(scaled_size(8))
+        ts_row.addWidget(QLabel("临时补旧1分钟:"))
+        self._ts_token_edit = QLineEdit()
+        self._ts_token_edit.setEchoMode(QLineEdit.Password)
+        self._ts_token_edit.setPlaceholderText("粘贴 tuaremax 访问凭证（仅本次，不保存）")
+        ts_row.addWidget(self._ts_token_edit, 1)
+        self._ts_only_cur_chk = QCheckBox("仅当前股票")
+        self._ts_only_cur_chk.setChecked(True)
+        ts_row.addWidget(self._ts_only_cur_chk)
+        self._ts_btn = QPushButton("补更早(临时)")
+        self._ts_btn.setMinimumHeight(scaled_size(32))
+        self._ts_btn.setStyleSheet(self._secondary_btn_qss())
+        self._ts_btn.clicked.connect(self._start_newtruview_backfill)
+        ts_row.addWidget(self._ts_btn)
+        lay.addLayout(ts_row)
+        self._ts_hint_lbl = QLabel("Tushare(tuaremax) 1分钟从 2021-11-23 起；按 2026→2025→…逐月倒序补；全市场耗时很大，默认仅当前股票")
+        self._ts_hint_lbl.setStyleSheet(f"color: {self._palette['muted']}; font-size: {fs(11)}px;")
+        self._ts_hint_lbl.setWordWrap(True)
+        lay.addWidget(self._ts_hint_lbl)
+
     def _build_integrity_tab(self):
         p2 = self._palette
         tab = QWidget()
@@ -1947,6 +1970,10 @@ class DataDialog(QDialog):
         self._stack.addWidget(tab)
 
     def _start_minute_download(self):
+        tw = getattr(self, "_tushare_worker", None)
+        if tw is not None and tw.isRunning():
+            QMessageBox.warning(self, "提示", "Tushare 临时补历史正在运行，请先点「停止」。")
+            return
         periods = []
         if self._minute_cb_1.isChecked():
             periods.append(1)
@@ -1995,6 +2022,105 @@ class DataDialog(QDialog):
         worker = getattr(self, "_minute_worker", None)
         if worker is not None:
             worker.abort()
+        tw = getattr(self, "_tushare_worker", None)
+        if tw is not None and tw.isRunning():
+            tw.abort()
+
+    def _start_newtruview_backfill(self):
+        """临时用 NewTruView 的 /market/minute 补 2021-11-23 起的 1 分钟旧数据。"""
+        token = self._ts_token_edit.text().strip()
+        if not token:
+            QMessageBox.warning(self, "提示", "请先粘贴 tuaremax 访问凭证（临时，不保存）。")
+            return
+        tw = getattr(self, "_tushare_worker", None)
+        if tw is not None and tw.isRunning():
+            QMessageBox.warning(self, "提示", "临时补历史正在运行，请先停止。")
+            return
+        mw_worker = getattr(self, "_minute_worker", None)
+        if mw_worker is not None and getattr(mw_worker, "isRunning", lambda: False)():
+            QMessageBox.warning(self, "提示", "普通分钟下载正在运行，请先停止/等待完成。")
+            return
+        start = self._minute_start_edit.date().toString("yyyyMMdd")
+        end = self._minute_end_edit.date().toString("yyyyMMdd")
+        if start > end:
+            QMessageBox.warning(self, "提示", "分钟线起始日期不能晚于终止日期。")
+            return
+        data_dir = self._get_data_dir()
+        stocks = None
+        if self._ts_only_cur_chk.isChecked():
+            code = str(getattr(getattr(self._mw, "_kline", None), "_code", "") or "").strip()
+            if not code:
+                QMessageBox.warning(self, "提示", "当前没有选中的 K 线股票，请先选择一只股票。")
+                return
+            from engine.minute_downloader import _market_sub
+            stocks = [(code, _market_sub(code))]
+        else:
+            from engine.minute_downloader import _is_a_share as _is_a
+            from engine.newtruview_minute import local_stock_queue
+            stocks = local_stock_queue(data_dir)
+            if not stocks:
+                QMessageBox.warning(self, "提示", "本地没有可补的股票日线文件。")
+                return
+        try:
+            from engine.tuaremax_minute import _reverse_month_ranges, TuaremaxMinuteWorker
+            chunks = len(list(_reverse_month_ranges(start, end)))
+            req_est = len(stocks) * chunks
+            if req_est > 1000:
+                ans = QMessageBox.question(
+                    self, "确认临时补历史",
+                    f"将处理 {len(stocks)} 只股票，预计约 {req_est} 次接口请求。\n"
+                    "试用卡每分钟限 120 次、单接口每日约 15000 次；全市场大范围可能跑不完，\n"
+                    "建议先勾「仅当前股票」或缩小日期范围。\n\n继续吗？",
+                    QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+                if ans != QMessageBox.Yes:
+                    return
+            w = TuaremaxMinuteWorker(token, data_dir, start, end,
+                                       stocks=stocks, parent=self)
+        except Exception as e:
+            QMessageBox.warning(self, "提示", f"无法启动临时补历史: {e}")
+            return
+        self._tushare_worker = w
+        self._ts_worker = w
+        w.sig_log.connect(self._on_newtruview_log)
+        w.sig_progress.connect(self._on_newtruview_progress)
+        w.sig_finished.connect(self._on_newtruview_finished)
+        self._ts_btn.setEnabled(False)
+        self._minute_stop_btn.setEnabled(True)
+        self._minute_prog.setRange(0, max(1, len(stocks)))
+        self._minute_prog.setValue(0)
+        self._minute_prog.setFormat("Tushare 临时补旧 0 / %m")
+        self._minute_log_edit.setVisible(True)
+        self._ts_token_edit.clear()      # 不把 token 留在内存/界面之外
+        self._ts_hint_lbl.setText("正在临时补历史 1 分钟；Token 已转入本次任务，不保存。")
+        w.start()
+
+    def _on_newtruview_log(self, msg):
+        self._minute_log_edit.append(str(msg))
+
+    def _on_newtruview_progress(self, cur, total):
+        self._minute_prog.setRange(0, max(total, 1))
+        self._minute_prog.setValue(cur)
+        self._minute_prog.setFormat("Tushare 临时补旧 %v / %m")
+
+    def _on_newtruview_finished(self, result):
+        w = self.sender()
+        result = result or {}
+        self._ts_btn.setEnabled(True)
+        self._minute_stop_btn.setEnabled(False)
+        try:
+            if w is not None:
+                w.deleteLater()
+        except Exception:
+            pass
+        self._tushare_worker = None
+        self._ts_worker = None
+        self._ts_hint_lbl.setText(
+            "临时补旧结束：新增 %s 条，跳过已有 %s 条，失败 %s 只%s"
+            % (result.get("added", 0), result.get("skipped", 0),
+               result.get("failed", 0),
+               "（已取消）" if result.get("cancelled") else ""))
+        if result.get("error"):
+            self._minute_log_edit.append("[Tushare临时] 异常: " + str(result["error"]))
 
     def _on_minute_log(self, msg):
         self._show_minute_log()
@@ -2239,6 +2365,11 @@ class DataDialog(QDialog):
 
     def closeEvent(self, event):
         """关闭对话框时，下载不中断，信号转到主窗口日志。"""
+        tw = getattr(self, "_tushare_worker", None)
+        if tw is not None and tw.isRunning():
+            QMessageBox.information(self, "正在补历史", "NewTruView 临时补历史还在运行，请先点「停止」再关闭。")
+            event.ignore()
+            return
         self._save_size()
         minute_worker = getattr(self, "_minute_worker", None)
         if minute_worker is not None and minute_worker.isRunning():

@@ -31,6 +31,7 @@ domain/stock.py
 domain/strategy.py
 engine/__init__.py
 engine/app_settings.py
+engine/archive_cleanup.py
 engine/autostart.py
 engine/backfill_ledger.py
 engine/backtester.py
@@ -82,6 +83,7 @@ engine/minute_ledger.py
 engine/minute_process_worker.py
 engine/minute_sync.py
 engine/minute_worker.py
+engine/newtruview_minute.py
 engine/push_chart.py
 engine/push_engine.py
 engine/rule_backtester.py
@@ -94,6 +96,7 @@ engine/scorers/upper_shadow_v5.py
 engine/strategy_manager.py
 engine/task_registry.py
 engine/tdx_server_pool.py
+engine/tuaremax_minute.py
 engine/turnover_ranking.py
 engine/turnover_source.py
 engine/universe.py

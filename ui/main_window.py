@@ -214,6 +214,7 @@ class MainWindow(QMainWindow):
         self._init_stall_watchdog()
         self._startup_maintenance_pending = True
         self._cleanup_stale_analysis_stage_dirs()
+        self._cleanup_orphaned_strategy_analysis()
         self._init_housekeeping_timer()
         self._init_health_check()
 
@@ -1867,6 +1868,67 @@ class MainWindow(QMainWindow):
         keys = list(self._strategies.keys())
         self._current_strategy = self._strategies.get(saved, self._strategies[keys[0]] if keys else None)
 
+    def _all_strategy_archive_hashes(self):
+        """所有现存策略（含隐藏模板和旧口径指纹）可认领的历史归档 hash。"""
+        try:
+            from engine.strategy_manager import StrategyManager
+            sd = str(STRATEGY_DIR)
+            mgr = StrategyManager(sd)
+            names = set(getattr(self, "_strategies", {}).keys())
+            if os.path.isdir(sd):
+                for n in os.listdir(sd):
+                    if n.startswith(".") or n == "__init__.py":
+                        continue
+                    p = os.path.join(sd, n)
+                    if os.path.isfile(os.path.join(p, "strategy.py")) or \
+                            (os.path.isfile(p) and n.endswith(".py")):
+                        names.add(n[:-3] if n.endswith(".py") else n)
+            hashes = set()
+            for name in sorted(names):
+                inst = getattr(self, "_strategies", {}).get(name)
+                if inst is None:
+                    try:
+                        cls, _scorer = mgr.load_strategy(name)
+                        inst = cls() if cls is not None else None
+                    except Exception:
+                        inst = None
+                if inst is None:
+                    continue
+                for fn in (self._analysis_strategy_hash,
+                           self._analysis_strategy_hash_legacy):
+                    try:
+                        h = fn(inst)
+                    except Exception:
+                        h = ""
+                    if h:
+                        hashes.add(h)
+            return hashes
+        except Exception:
+            return set()
+
+    def _cleanup_orphaned_strategy_analysis(self):
+        """只隔离 hash 已不属于任何现存策略的分析日期；不确定的旧归档保留不动。"""
+        if "pytest" in sys.modules or os.environ.get("PYTEST_CURRENT_TEST"):
+            return {}
+        try:
+            hashes = self._all_strategy_archive_hashes()
+            if not hashes:
+                return {}
+            from engine.archive_cleanup import quarantine_orphaned_analysis
+            res = quarantine_orphaned_analysis(
+                self._analysis_base_dir, hashes, apply=True)
+            if res.get("moved"):
+                self._log(
+                    f"[分析] 已隔离 {res['moved']} 个失效策略历史归档，"
+                    f"可恢复：{res.get('quarantine_dir')}")
+            return res
+        except Exception as e:
+            try:
+                self._log(f"[分析] 失效归档检查失败: {e}")
+            except Exception:
+                pass
+            return {}
+
     def _reload_analysis_strategy(self, sname):
         """仅重载分析面板当前策略实例，不修改调度器里的预筛选/盘中/推送对象。"""
         if not sname:
@@ -2867,6 +2929,7 @@ class MainWindow(QMainWindow):
         if saved in self._strategies:
             self._strat_combo.setCurrentText(saved)
         self._strat_combo.blockSignals(False)
+        self._cleanup_orphaned_strategy_analysis()
 
     def _on_strategy_changed(self, name):
         if name in self._strategies:
@@ -4761,10 +4824,13 @@ class MainWindow(QMainWindow):
             data_dir = os.path.join(str(ROOT_DIR), "data")
             res = run_housekeeping(self._analysis_base_dir, log_dir, data_dir,
                                    active_stage_roots=active)
-            if res.get("staged") or res.get("logs") or res.get("tmp"):
+            if (res.get("staged") or res.get("logs") or res.get("health")
+                    or res.get("tmp")):
                 self._log(
                     f"[清理] 定时清理：分析临时区 {res.get('staged', 0)} 个 / "
                     f"旧日志 {res.get('logs', 0)} 个（{res.get('log_bytes', 0) / 1048576:.1f} MB） / "
+                    f"过期健康报告 {res.get('health', 0)} 个"
+                    f"（{res.get('health_bytes', 0) / 1048576:.1f} MB） / "
                     f"残留 .tmp {res.get('tmp', 0)} 个")
             return res
         except Exception as e:
@@ -5313,7 +5379,20 @@ class MainWindow(QMainWindow):
             cache[self._fwd_cache_key(code, date_str)] = value
             item = items.get((code, date_str))
             if item is not None:
-                self._update_fwd_item(item, value, numeric)
+                try:
+                    from PyQt5 import sip
+                    if sip.isdeleted(item):
+                        continue
+                except Exception:
+                    pass
+                try:
+                    # 表格可能已重建，旧 QTableWidgetItem 的 C++ 对象已被删；
+                    # 值仍写入缓存，新表格会直接取缓存，不要再碰失效 item。
+                    if item.tableWidget() is None:
+                        continue
+                    self._update_fwd_item(item, value, numeric)
+                except RuntimeError:
+                    continue
         self._fwd_context = None
 
     def _on_fwd_worker_finished(self):
@@ -7342,7 +7421,6 @@ class MainWindow(QMainWindow):
         target = dates[idx]
         if target == cur:
             return
-        self._log(f"[分时] {code} 切换到 {target}")
         self._open_minute_panel(code, name, target)
 
     def _kline_dates_for_step(self):

@@ -195,7 +195,10 @@ class BacktestDialog(QDialog):
         if strategy is None:
             return
         self._start_btn.setEnabled(False)
-        bt = RuleBacktester(self._mw.provider, self._mw.scanner, str(ROOT_DIR))
+        hash_fn = getattr(self._mw, "_analysis_strategy_hash", None)
+        strategy_hash = hash_fn(strategy) if callable(hash_fn) else ""
+        bt = RuleBacktester(self._mw.provider, self._mw.scanner,
+                            str(ROOT_DIR), strategy_hash=strategy_hash)
         self._worker = BacktestWorker(bt, strategy, params, parent=self)
         self._worker.sig_progress.connect(self._on_progress)
         self._worker.sig_finished.connect(self._on_finished)
@@ -204,13 +207,14 @@ class BacktestDialog(QDialog):
     def _on_cancel(self):
         if self._worker is not None:
             self._worker.request_stop()
-        self._start_btn.setEnabled(True)
+            self._cancel_btn.setEnabled(False)
 
     def _on_progress(self, current, total, date_str):
         self.setWindowTitle(f"规则回测 {current}/{total} {date_str}")
 
     def _on_finished(self, result):
         self._start_btn.setEnabled(True)
+        self._cancel_btn.setEnabled(True)
         self._render_result(result)
         self._save_json(result)
 
@@ -222,7 +226,10 @@ class BacktestDialog(QDialog):
             for c, v in enumerate(values):
                 self._trade_table.setItem(r, c, QTableWidgetItem(str(v)))
         s = result.summary
+        prefix = "已取消，结果不完整；" if getattr(result, "cancelled", False) else ""
         self._summary_label.setText(
+            prefix +
+            "口径：单仓、每日最多1笔（按P日跌幅倒序，取首个可成交信号）。 "
             f"总笔数 {s['total']} 胜率 {s.get('win_rate')} "
             f"平均收益 {s.get('avg_return_pct')}% "
             f"累计收益 {s.get('total_return_pct')}% "
@@ -244,6 +251,8 @@ class BacktestDialog(QDialog):
             "start": result.start,
             "end": result.end,
             "capital": result.capital,
+            "cancelled": bool(getattr(result, "cancelled", False)),
+            "selection_rule": "single_position_first_tradable_per_day",
             "summary": result.summary,
             "verdict": result.verdict,
             "trades": [

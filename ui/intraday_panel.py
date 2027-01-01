@@ -38,10 +38,23 @@ class _WheelStepFilter(QObject):
     # 一格滚轮 = 120 单位；触控板一次滑动会连发很多 1~30 的小 delta，
     # 直接按事件个数走会一次跳好几天，所以先累计、够一格才走一天。
     _STEP_UNIT = 120
+    # 一次物理滚动（一格）在部分鼠标/Windows 驱动下会连续发多条 Wheel 事件；
+    # 旧修复只限“单条事件一天”，多条连续事件仍会各走一天。同一串事件只允许
+    # 发出一次切换后进入 250ms 冷却，期间同一串连续事件都不再切日；冷却从
+    # emit 返回后才开始计时（重载图表可能阻塞 >250ms，不能用事件到达时间差）。
+    # 冷却结束后允许继续滚，不会因为长按/连续滚动而永远锁死。
+    _GESTURE_GAP_MS = 250
 
     def __init__(self, parent=None):
         super().__init__(parent)
         self._acc = 0
+        self._stepped = False
+        self._gesture_timer = QTimer(self)
+        self._gesture_timer.setSingleShot(True)
+        self._gesture_timer.timeout.connect(self._end_gesture)
+
+    def _end_gesture(self):
+        self._stepped = False
 
     def eventFilter(self, obj, event):
         if event.type() == QEvent.Wheel:
@@ -56,13 +69,16 @@ class _WheelStepFilter(QObject):
                     delta = 0
             if delta:
                 self._acc += delta
-                # 一次滚轮事件最多换一天：部分鼠标/驱动一格会发 240 甚至更多，
-                # 以前按 120 累计 while 会一次走 2 天；这里满一格就发一次并清零。
+                # 一次滚轮事件与同一串连续事件合计最多换一天；高分辨率 240/360
+                # 或驱动拆分出的多条事件都不能一次跳多天。
                 if abs(self._acc) >= self._STEP_UNIT:
-                    # 向下滚(负) = 后一天，向上滚(正) = 前一天
-                    forward = self._acc < 0
+                    if not self._stepped:
+                        # 向下滚(负) = 后一天，向上滚(正) = 前一天
+                        forward = self._acc < 0
+                        self._stepped = True
+                        self.sig_step.emit(1 if forward else -1)
+                        self._gesture_timer.start(self._GESTURE_GAP_MS)
                     self._acc = 0
-                    self.sig_step.emit(1 if forward else -1)
             return True
         return super().eventFilter(obj, event)
 

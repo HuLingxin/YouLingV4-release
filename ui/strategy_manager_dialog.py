@@ -457,6 +457,15 @@ class StrategyManagerDialog(QDialog):
         if not ok or not new_name.strip():
             return
         new_name = new_name.strip()
+        mw = self._mw
+        old_inst = getattr(mw, "_strategies", {}).get(old_name)
+        old_hashes = []
+        for fname in ("_analysis_strategy_hash", "_analysis_strategy_hash_legacy"):
+            fn = getattr(mw, fname, None)
+            try:
+                old_hashes.append(fn(old_inst) if callable(fn) and old_inst is not None else "")
+            except Exception:
+                old_hashes.append("")
         try:
             if os.path.isdir(fpath):
                 sp = os.path.join(fpath, "strategy.py")
@@ -484,6 +493,32 @@ class StrategyManagerDialog(QDialog):
         self._reload_main_window(new_name)
         self._refresh_list(select_key=new_name)
         self._load_editor(new_name)
+        if new_name != old_name:
+            try:
+                new_inst = getattr(self._mw, "_strategies", {}).get(new_name)
+                new_hashes = []
+                for fname in ("_analysis_strategy_hash",
+                              "_analysis_strategy_hash_legacy"):
+                    fn = getattr(self._mw, fname, None)
+                    new_hashes.append(
+                        fn(new_inst) if callable(fn) and new_inst is not None else "")
+                if all(old_hashes) and all(new_hashes):
+                    from engine.archive_cleanup import migrate_analysis_archive_strategy
+                    try:
+                        base_dir = self._mw._analysis_base_dir
+                    except Exception:
+                        from config import ROOT_DIR
+                        base_dir = str(ROOT_DIR)
+                    hmap = {old_hashes[i]: new_hashes[i]
+                            for i in range(len(old_hashes))
+                            if old_hashes[i] != new_hashes[i]}
+                    moved = migrate_analysis_archive_strategy(
+                        base_dir, old_name, new_name, hmap)
+                    if moved.get("moved"):
+                        self._mw_log(
+                            f"[分析] 已迁移改名策略的历史归档 {moved['moved']} 个日期")
+            except Exception:
+                pass
 
     def _migrate_saved_params(self, old_name: str, new_name: str) -> None:
         """重命名后把已保存的参数覆盖迁到新名下，否则参数会悄悄回到默认值。"""
