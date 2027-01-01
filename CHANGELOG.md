@@ -1,5 +1,28 @@
 # 更新日志
 
+## 2027-01-01 · 快照（V5.0.11）
+
+本版主要是稳定性修复、测试修复和主窗口分层整理，功能与 V5.0.10 相同。
+
+### 修复
+- 下载锁记录下载类型：分钟线下载不再阻塞本月扫描（仅读日线）；日线下载/维护仍会跳过，避免空档归档；
+- 分钟下载空闲自动加速：60 秒无键鼠输入且 CPU 不高时并发 2→8，键鼠回来立即降 2；任务配置新增开关；
+- 空闲闸门成为分钟下载唯一有效并发限制；自适应失败只通知闸门退避，避免两套并发控制打架；
+- 退出等待超时兜底：强制结束分钟下载子进程（terminate → kill），父线程仍释放下载锁；退出日志不再有未退出任务；
+- 分钟任务引用统一到 `MainWindow._minute_jobs`（bulk/intraday），旧属性改兼容 property，DataDialog 不再自己长期持有 worker；
+- 数据窗口重开改为从统一登记重新 attach 信号；关闭窗口不再清空共享任务。
+
+### 结构整理
+- 从 `ui/main_window.py` 拆出 worker：`analysis_workers.py`、`overview_workers.py`、`status_worker.py`、`scan_workers.py`、`update_workers.py`、`analysis_widgets.py`；
+- `main_window.py` 从约 8,479 行降到约 7,360 行，现在只剩 `MainWindow` 类；
+- 下载进度日志格式化 4 份复制合并成 `ui.utils.progress_log_line`；
+- 移除 `engine/download_adaptive.py → ui.settings_schema` 反向依赖；
+- 清理不在布局中的旧数据源指示盒/旧检测按钮（检测状态容器保留兼容）。
+
+### 测试
+- 修复测试用例收尾：等待 MainWindow 后台 QThread 并删除遗留下窗口，解决 `QThread: Destroyed` 非 0 退出码和 `test_main_window_download.py` 后半段卡在 `app.setStyleSheet`（旧窗口堆积）；
+- `test_main_window_download.py` 全量 45 项 48 秒通过，exit 0；分钟相关 159 项通过。
+
 ## 2027-01-01 · 发布（V5.0.10）
 
 本版为 V5.0.9 的依赖/安装环境一致性修正版。

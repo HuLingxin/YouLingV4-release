@@ -78,7 +78,7 @@ class MinuteDownloadProcessWorker(QThread):
     def run(self):
         # 父进程仍持全市场下载锁：防止旧的进程内 worker / 其他自动下载同时写同一批文件。
         from engine.downloader import try_acquire_download, release_download
-        if self._use_global_lock and not try_acquire_download():
+        if self._use_global_lock and not try_acquire_download("minute"):
             self.sig_log.emit("[分钟] 已有下载在进行，本次跳过")
             self.sig_finished.emit({"error": "busy"})
             return
@@ -141,5 +141,40 @@ class MinuteDownloadProcessWorker(QThread):
         try:
             if self._ctrl_parent is not None:
                 self._ctrl_parent.send("abort")
+        except Exception:
+            pass
+
+    def force_stop(self, grace_s=1.0, kill_wait_s=1.0):
+        """退出超时兜底：再 abort，宽限后 terminate → kill 子进程。
+
+        正常“停止”按钮仍走 abort（当前股票做完）；只有退出等待超时才走到这里。
+        子进程写盘是临时文件+原子替换，强制结束不会留下半截文件；下载断点仍在本地文件里。
+        """
+        try:
+            self.abort()
+        except Exception:
+            pass
+        proc = getattr(self, "_proc", None)
+        if proc is None:
+            return
+        try:
+            if proc.is_alive():
+                proc.join(float(grace_s))
+            if proc.is_alive():
+                try:
+                    self.sig_log.emit("[分钟] 退出超时，强制结束下载子进程")
+                except Exception:
+                    pass
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+                proc.join(float(kill_wait_s))
+            if proc.is_alive():
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                proc.join(1.0)
         except Exception:
             pass

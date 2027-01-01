@@ -10,7 +10,7 @@ from PyQt5.QtWidgets import (
     QCheckBox, QComboBox, QFrame
 )
 from PyQt5.QtCore import QDate, QSettings, pyqtSignal
-from ui.utils import scaled_size, fs, disable_scroll_on_selectors
+from ui.utils import scaled_size, fs, disable_scroll_on_selectors, progress_log_line
 from ui.settings_schema import get_setting
 from ui.safe_worker import SafeWorker
 from ui.fieldset import FieldsetGroupBox
@@ -354,57 +354,70 @@ class DataDialog(QDialog):
         self._auto_detect()
         self._adopt_running_downloaders_for_stop()
 
-    def _adopt_running_downloaders_for_stop(self):
-        """重新打开数据窗口时，接管主窗口中仍在后台运行的日线/分钟线任务。
+    # _minute_worker 兼容属性 → 主窗口 _minute_jobs["bulk"] 唯一登记处。
+    # 关闭数据窗口不再把 worker 从本窗口“转移”到主窗口（两边各自存一份）；
+    # 始终是同一份登记，重新打开时 attach 的也是它。
+    @property
+    def _minute_worker(self):
+        mw = getattr(self, "_mw", None)
+        getter = getattr(mw, "minute_job", None)
+        if callable(getter):
+            return getter("bulk")
+        return getattr(self, "_local_minute_worker", None)
 
-        目的：关闭窗口后任务继续（既有行为不变、不弹确认），但再次打开时
-        「停止」按钮必须可用。原实现：closeEvent 把 worker 移交主窗口并清空
-        self._worker，重新打开后按钮仍是构造时的灰色，停止函数也只认 self._worker。
-        这里只做“重新接管”：把 worker 引用接回来、启用停止/禁用开始，并把
-        进度/日志/完成信号重新接到本窗口的现有处理函数。
-        """
-        mw = self._mw
-        pairs = (
-            ("_bg_downloader", "_worker", "_dl_btn", "_stop_btn",
-             ("_on_dl_progress", "_on_dl_log", "_on_dl_finished")),
-            ("_bg_minute_downloader", "_minute_worker", "_minute_btn", "_minute_stop_btn",
-             ("_on_minute_progress", "_on_minute_log", "_on_minute_finished")),
-        )
-        for bg_attr, worker_attr, start_attr, stop_attr, handlers in pairs:
-            w = getattr(mw, bg_attr, None)
-            if w is None or not callable(getattr(w, "isRunning", None)) or not w.isRunning():
+    @_minute_worker.setter
+    def _minute_worker(self, w):
+        mw = getattr(self, "_mw", None)
+        put = getattr(mw, "_minute_job_set", None)
+        if callable(put):
+            put("bulk", w)
+        else:
+            self._local_minute_worker = w
+
+    def _reattach_worker(self, w, start_btn, stop_btn, handlers):
+        """把已在主窗口共享登记里的运行中 worker 重新接到本窗口的按钮/槽。"""
+        getattr(self, start_btn).setEnabled(False)
+        getattr(self, stop_btn).setEnabled(True)
+        for sig_name, handler_name in zip(("sig_progress", "sig_log", "sig_finished"), handlers):
+            sig = getattr(w, sig_name, None)
+            handler = getattr(self, handler_name, None)
+            if sig is None or handler is None:
                 continue
-            setattr(self, worker_attr, w)
             try:
-                getattr(self, start_attr).setEnabled(False)
-                getattr(self, stop_attr).setEnabled(True)
+                sig.disconnect(handler)
             except Exception:
                 pass
-            for sig_name, handler_name in zip(("sig_progress", "sig_log", "sig_finished"), handlers):
-                sig = getattr(w, sig_name, None)
-                handler = getattr(self, handler_name, None)
-                if sig is None or handler is None:
-                    continue
+            try:
+                sig.connect(handler)
+            except Exception:
+                pass
+
+    def _adopt_running_downloaders_for_stop(self):
+        """重新打开数据窗口：只把主窗口已持有 worker 的信号重新接到本窗口（不复制所有权）。"""
+        mw = self._mw
+        d = getattr(mw, "_bg_downloader", None)
+        if d is not None and callable(getattr(d, "isRunning", None)) and d.isRunning():
+            self._worker = d
+            self._reattach_worker(d, "_dl_btn", "_stop_btn",
+                                  ("_on_dl_progress", "_on_dl_log", "_on_dl_finished"))
+        # 分钟 worker 唯一登记在主窗口 _minute_jobs["bulk"]；本窗口的 _minute_worker
+        # 只是指向它的兼容属性，不再写回、不再复制一份。
+        w = mw.minute_job("bulk") if callable(getattr(mw, "minute_job", None)) else None
+        if w is None:
+            w = getattr(mw, "_bg_minute_downloader", None)
+        if w is not None and callable(getattr(w, "isRunning", None)) and w.isRunning():
+            self._reattach_worker(w, "_minute_btn", "_minute_stop_btn",
+                                  ("_on_minute_progress", "_on_minute_log", "_on_minute_finished"))
+            sc = getattr(w, "sig_chunk", None)
+            if sc is not None:
                 try:
-                    sig.disconnect(handler)     # 避免反复打开窗口重复接同一 handler
+                    sc.disconnect(self._on_minute_chunk)
                 except Exception:
                     pass
                 try:
-                    sig.connect(handler)
+                    sc.connect(self._on_minute_chunk)
                 except Exception:
                     pass
-            if bg_attr == "_bg_minute_downloader":
-                # 重开窗口也要恢复「第i/N块」进度文本
-                _sc = getattr(w, "sig_chunk", None)
-                if _sc is not None:
-                    try:
-                        _sc.disconnect(self._on_minute_chunk)
-                    except Exception:
-                        pass
-                    try:
-                        _sc.connect(self._on_minute_chunk)
-                    except Exception:
-                        pass
 
     def _save_size(self):
         self._s.setValue("ui/data_dialog/width", max(self.width(), self.minimumWidth()))
@@ -2018,6 +2031,13 @@ class DataDialog(QDialog):
             self._minute_prog.setFormat('准备中...')
 
     def _on_minute_finished(self, result):
+        # 结束即释放主窗口 bulk 登记（只清自身的 worker，避免清掉新任务）
+        try:
+            w = self.sender()
+            if w is None or w is getattr(self, "_minute_worker", None):
+                self._minute_worker = None
+        except Exception:
+            pass
         self._minute_btn.setEnabled(True)
         self._minute_stop_btn.setEnabled(False)
         result = result or {}
@@ -2234,21 +2254,18 @@ class DataDialog(QDialog):
                     pass
             if hasattr(self._mw, "_log"):
                 def _bg_minute_progress(c, t):
-                    if c < 0:
-                        self._mw._log(f"[分钟] 连接数据源... ({-c}%)")
-                        return
-                    step = max(t // 20, 1)
-                    if c % step == 0 or c == t:
-                        pct = c * 100 // max(t, 1)
-                        bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-                        self._mw._log(f"[分钟] [{bar}] {pct:3d}% {c}/{t}")
+                    line = progress_log_line("分钟", c, t)
+                    if line:
+                        self._mw._log(line)
                 minute_worker.sig_progress.connect(_bg_minute_progress)
                 minute_worker.sig_log.connect(lambda m: self._mw._log(m))
                 minute_worker.sig_finished.connect(
                     lambda r: self._mw._log(_format_minute_finished(r)))
-            # 转移 worker 所有权，防止 GC（与日线 _bg_downloader 同理）
-            self._mw._bg_minute_downloader = minute_worker
-            self._minute_worker = None
+            # 真实主窗口有 _minute_jobs["bulk"]，引用本来就在那里，不需要转移/清空；
+            # FakeMW/旧调用没有登记处，保留旧式“转后台”兼容路径。
+            if not callable(getattr(self._mw, "minute_job", None)):
+                self._mw._bg_minute_downloader = minute_worker
+                self._minute_worker = None
             self._mw._log("[分钟] 对话框已关闭，分钟线下载在后台继续...")
         dedupe_worker = getattr(self, "_dedupe_worker", None)
         if dedupe_worker is not None and dedupe_worker.isRunning():
@@ -2327,11 +2344,9 @@ class DataDialog(QDialog):
             # 转到主窗口日志
             if hasattr(self._mw, '_log'):
                 def _bg_progress(c, t, code):
-                    step = max(t // 20, 1)
-                    if c % step == 0 or c == t:
-                        pct = c * 100 // max(t, 1)
-                        bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-                        self._mw._log(f"[下载] [{bar}] {pct:3d}% {c}/{t}")
+                    line = progress_log_line("下载", c, t)
+                    if line:
+                        self._mw._log(line)
                 self._worker.sig_progress.connect(_bg_progress)
                 self._worker.sig_log.connect(lambda m: self._mw._log(m))
                 self._worker.sig_finished.connect(

@@ -16,7 +16,7 @@ from apscheduler.triggers.cron import CronTrigger
 
 from .scanner import Scanner
 from .downloader import (DownloadEngine, try_acquire_download, release_download,
-                         is_download_active, register_download_finished,
+                         is_download_active, get_active_download_kind, register_download_finished,
                          _retry_failure_total, source_order_for)
 from .push_engine import PushEngine
 from .data_integrity import IntegrityEngine
@@ -2658,8 +2658,17 @@ class TaskScheduler:
         archived = set(list_dates_with_analysis_records(root, sname))
         overwrite_dates = set(overwrite_dates or ())
         if is_download_active():
-            _log("[扫描本月] 本地数据正在下载/维护中，本次跳过（完成后请重新扫描，避免空档归档）")
-            return stats
+            _kind = ""
+            try:
+                _kind = str(get_active_download_kind() or "")
+            except Exception:
+                _kind = ""
+            # 分钟线下载只写 minline，不碰月扫描读取的日线：不应阻塞本月扫描。
+            # 日线下载/维护/修复（kind 默认 download）仍要跳过，避免半份日线扫出空档归档。
+            if _kind != "minute":
+                _log("[扫描本月] 本地数据正在下载/维护中，本次跳过（完成后请重新扫描，避免空档归档）")
+                return stats
+            _log("[扫描本月] 分钟线下载进行中，日线数据不受影响，继续按现有本地日线扫描")
         data_latest = ""
         try:
             getter = getattr(self.provider, "get_latest_date", None)

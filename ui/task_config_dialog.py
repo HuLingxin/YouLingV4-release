@@ -225,6 +225,9 @@ class TaskConfigDialog(QDialog):
         self._minute_chk = QCheckBox("自动下载分钟线")
         self._minute_chk.setChecked(False)
         ml.addWidget(self._minute_chk)
+        self._idle_boost_chk = QCheckBox("空闲时自动加速分钟下载（60 秒无键鼠输入时提速，回来后降速）")
+        self._idle_boost_chk.setChecked(True)
+        ml.addWidget(self._idle_boost_chk)
         period_row = QHBoxLayout()
         period_row.setSpacing(scaled_size(8))
         period_row.addWidget(QLabel("下载周期:"))
@@ -353,6 +356,9 @@ class TaskConfigDialog(QDialog):
         # 分钟线自动下载开关与深度（默认关、22）
         self._minute_chk.setChecked(
             self._s.value("task/minute_download/enabled", False, type=bool)
+        )
+        self._idle_boost_chk.setChecked(
+            self._s.value("task/minute_download/idle_boost", True, type=bool)
         )
         self._minute_depth.setValue(
             self._s.value("task/minute_download/depth", 22, type=int)
@@ -751,6 +757,7 @@ class TaskConfigDialog(QDialog):
     def _on_save(self):
         self._s.setValue("arch/enabled", self._chk_enabled.isChecked())
         self._s.setValue("task/minute_download/enabled", self._minute_chk.isChecked())
+        self._s.setValue("task/minute_download/idle_boost", self._idle_boost_chk.isChecked())
         self._s.setValue("task/minute_download/depth", self._minute_depth.value())
         chosen = [str(p) for p, cb in ((1, self._minute_cb_1), (15, self._minute_cb_15))
                   if cb.isChecked()]

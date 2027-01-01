@@ -62,3 +62,17 @@ def font_aware_min_width(widget, sample_text: str, padding: int = 16) -> int:
         w += 24
     return w
 
+
+def progress_log_line(prefix, cur, total, connect_text="连接数据源..."):
+    """下载进度→一行日志文字；不需要回报时返回空串。
+
+    统一分钟线/日线/维护的 '# 进度条' 复制粘贴（4 份 → 1 份）。
+    """
+    if cur < 0:
+        return f"[{prefix}] {connect_text} ({-cur}%)"
+    step = max(total // 20, 1)
+    if total > 0 and (cur % step == 0 or cur == total):
+        pct = cur * 100 // total
+        bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
+        return f"[{prefix}] [{bar}] {pct:3d}% {cur}/{total}"
+    return ""

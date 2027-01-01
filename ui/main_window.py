@@ -31,11 +31,19 @@ from engine.watchdog import TaskWatchdog
 from ui.stall_watch import (is_stalled, is_suspend_gap,
                             capture_main_thread_stack, POLL_INTERVAL_S)
 from ui.safe_worker import SafeWorker
+from ui.analysis_workers import _AnalysisMonthThread, _AnalysisYearThread
+from ui.overview_workers import _OverviewClosedDayWorker, _OverviewConceptMembersWorker
+from ui.status_worker import _StatusWorker
+from ui.update_workers import _ExitCleanupWorker, _OneClickUpdateWorker
+from ui.analysis_widgets import _AnalysisYearCombo
+from ui.scan_workers import (
+    ScanWorker, PreScreenWorker, PushNowWorker, RerunPushWorker, NameRefreshWorker, FGWorker, FGAutoWorker, IndexQuoteWorker, EmotionWorker, SchedWorker
+)
 from ui.analysis_budget import month_rows_hint
 from ui.kline_widget import KLineWidget
 from ui.kline_loader import (RealtimeOverlay, RT_MERGE_WINDOW, RT_OVERLAY_LIMIT,
                              merge_realtime_row)
-from ui.utils import scaled_size, fs, disable_scroll_on_selectors
+from ui.utils import scaled_size, fs, disable_scroll_on_selectors, progress_log_line
 from ui.nav_table import (_NavTable, NumericItem,  # 中栏/弹窗股票表格的滚轮与键盘导航
                           finish_table_fill)
 from ui.fieldset import FieldsetGroupBox
@@ -60,583 +68,6 @@ def _normalize_watchlist_payload(data):
 
 
 # ── 数值排序辅助 ──
-class ScanWorker(SafeWorker):
-    sig_log = pyqtSignal(str)
-    sig_progress = pyqtSignal(int, int, str)
-    sig_result = pyqtSignal(list)
-    sig_done = pyqtSignal()
-
-    def __init__(self, scanner, strategy, date, prefixes=None, with_realtime=False,
-                 cancel_event=None, parent=None):
-        super().__init__(parent)
-        self.scanner = scanner
-        self.strategy = strategy
-        self.date = date
-        self.prefixes = prefixes
-        self.with_realtime = with_realtime
-        self.cancel_event = cancel_event
-
-    def _run(self):
-        try:
-            signals = self.scanner.run(
-                target_date=self.date, strategy=self.strategy,
-                prefixes=self.prefixes,
-                skip_l1=False, check_bottom=True,
-                with_realtime=self.with_realtime,
-                cancel_event=self.cancel_event,
-                log_callback=lambda m: self.sig_log.emit(m),
-                progress_callback=lambda c, t, cd: self.sig_progress.emit(c, t, cd),
-            )
-            self.sig_result.emit(signals)
-        except Exception as e:
-            self.sig_log.emit(f"[ERROR] {e}")
-        self.sig_done.emit()
-
-
-class PreScreenWorker(SafeWorker):
-    sig_log = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, scheduler, parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-
-    def _run(self):
-        try:
-            self.scheduler.run_post_market_now(force=True)
-        except Exception as e:
-            self.sig_log.emit(f"[预筛选] 异常: {e}")
-        self.sig_done.emit()
-
-
-class PushNowWorker(SafeWorker):
-    """托盘「立即推送」后台线程：交易时段重跑，非交易时段重发最近归档。"""
-    sig_log = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, scheduler, parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-
-    def _run(self):
-        try:
-            self.scheduler.run_push_manual()
-        except Exception as e:
-            self.sig_log.emit(f"[立即推送] 异常: {e}")
-        self.sig_done.emit()
-
-
-class RerunPushWorker(SafeWorker):
-    """托盘「重跑推送」后台线程：盘后按最新数据重跑最终选股并推送。"""
-    sig_log = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, scheduler, parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-
-    def _run(self):
-        try:
-            self.scheduler.rerun_push_now()
-        except Exception as e:
-            self.sig_log.emit(f"[重跑推送] 异常: {e}")
-        self.sig_done.emit()
-
-
-class NameRefreshWorker(SafeWorker):
-    """后台刷新股票名称表（ST/摘帽判定）：联网拉取全部在线执行，不占主线程。"""
-
-    def __init__(self, scheduler, parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-
-    def _run(self):
-        sched = getattr(self, "scheduler", None)
-        if sched is None:
-            return
-        fn = getattr(sched, "_refresh_stock_name_table", None)
-        if fn is None:
-            return
-        try:
-            fn()
-        except Exception as e:
-            self.sig_error.emit(f"名称表后台刷新失败: {e}")
-
-
-class FGWorker(SafeWorker):
-    sig_log = pyqtSignal(str)
-    sig_result = pyqtSignal(dict)
-    sig_done = pyqtSignal()
-
-    def __init__(self, engine, mode, parent=None):
-        super().__init__(parent)
-        self.engine, self.mode = engine, mode
-
-    def _run(self):
-        try:
-            r = self.engine.calculate(mode=self.mode)
-            if r: self.sig_result.emit(r)
-        except Exception as e:
-            self.sig_log.emit(f"[ERROR] {e}")
-        self.sig_done.emit()
-
-
-class FGAutoWorker(SafeWorker):
-    """贪恐自动补充：latest_date/cached 判断全部在后台线程执行。"""
-    sig_log = pyqtSignal(str)
-    sig_result = pyqtSignal(dict)
-    sig_skip = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, engine, parent=None):
-        super().__init__(parent)
-        self.engine = engine
-
-    def _run(self):
-        try:
-            target = self.engine.latest_data_date()
-            if not target:
-                self.sig_skip.emit("未找到本地日线日期，跳过自动计算")
-                return
-            cached = self.engine.latest_cached()
-            if cached and str(cached.get("date", "")) == str(target):
-                self.sig_skip.emit(f"最新交易日指数已存在 ({target})，无需自动计算")
-                return
-            self.sig_log.emit(f"数据更新完成，自动计算 {target} 贪恐指数...")
-            r = self.engine.calculate(mode="post_market")
-            if r:
-                self.sig_result.emit(r)
-        except Exception as e:
-            self.sig_log.emit(f"[贪恐] 自动计算异常: {e}")
-        finally:
-            self.sig_done.emit()
-
-
-# ── 【特殊备注：可回滚·贪恐V2】V2 后台任务（新增；回退删掉本段两个类即可）──────
-class IndexQuoteWorker(SafeWorker):
-    """四大指数报价/家数后台拉取（公开接口，8 秒超时）。
-
-    只做一次网络请求 + 解析，失败发 sig_failed，主窗口保持上次数据，不影响其它功能。
-    """
-
-    sig_ok = pyqtSignal(dict)
-    sig_failed = pyqtSignal()
-
-    def __init__(self, parent=None, tdx_path="", provider=None):
-        super().__init__(parent)
-        self._tdx_path = tdx_path
-        self._provider = provider
-
-    def _run(self):
-        from engine import index_breadth, market_session
-        trading = False
-        try:
-            phase = market_session.intraday_phase(datetime.now())
-            trading = phase not in (market_session.OFF_DAY,)
-        except Exception:
-            trading = False
-        # 盘中：拿一次全市场实时行情，用本地数据源算当日涨跌家数（不依赖外部接口）
-        quotes = {}
-        if trading and self._provider is not None:
-            try:
-                quotes = self._provider.get_realtime_quotes(self._all_codes()) or {}
-            except Exception:
-                quotes = {}
-        # 公开接口优先（还能给出沪深300 成分家数）；失败回落实时行情/本地日线
-        rows = index_breadth.collect(self._tdx_path, live_quotes=quotes,
-                                     allow_local_daily=not trading)
-        if rows:
-            self.sig_ok.emit(rows)
-        else:
-            self.sig_failed.emit()
-
-    def _all_codes(self):
-        """本地日线文件名 → 全部 A 股代码（用于盘中批量取行情）。"""
-        import glob
-        codes = []
-        base = os.path.join(str(self._tdx_path or ""), "vipdoc")
-        for market in ("sh", "sz"):
-            for path in glob.iglob(os.path.join(base, market, "lday", "*.day")):
-                code = os.path.basename(path)[2:-4]
-                if code.startswith(("60", "68", "00", "30")):
-                    codes.append(code)
-        return codes
-
-
-class EmotionWorker(SafeWorker):
-    """贪恐 V2 后台任务：盘中算当日实时值 / 盘后补算序列。全市场读盘，必须后台跑。"""
-    sig_log = pyqtSignal(str)
-    sig_result = pyqtSignal(dict)
-    sig_skip = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, service, mode, parent=None):
-        super().__init__(parent)
-        self.service, self.mode = service, mode
-        self.did_work = False
-        self.local_date = ""          # 本地日线最新日期（盘后检查一次取得）
-        self.history_date = ""        # 贪恐序列最新日期
-        self.completed_today = False  # 当天序列已补齐 → 调用方当天不再重复扫描
-
-    def _check_after_close(self):
-        """后台做一次盘后状态读取；旧测试桩只实现 needs_after_close 时兼容。"""
-        status_fn = getattr(self.service, "after_close_status", None)
-        if callable(status_fn):
-            status = status_fn() or {}
-            self.local_date = str(status.get("local_date") or "")
-            self.history_date = str(status.get("history_date") or "")
-            return bool(status.get("needed"))
-        return bool(self.service.needs_after_close())
-
-    def _run(self):
-        try:
-            if self.mode == "after_close":
-                today = datetime.now().strftime("%Y%m%d")
-                if not self._check_after_close():
-                    self.completed_today = bool(
-                        self.local_date == today
-                        and self.history_date >= self.local_date)
-                    self.sig_skip.emit("贪恐V2 序列已是最新，无需补算")
-                    return
-                self.did_work = True
-                self.sig_log.emit("数据更新完成，补算贪恐 V2 序列...")
-                self.service.ensure_history()
-                snap = self.service.close_snapshot()
-                try:
-                    latest = self.service.latest_history_date()
-                    if latest:
-                        self.history_date = str(latest)
-                except Exception:
-                    pass
-                self.completed_today = bool(
-                    self.local_date == today and self.history_date >= self.local_date)
-            else:
-                self.sig_log.emit("计算当日盘中贪恐 V2（全市场实时）...")
-                snap = self.service.intraday()
-            if snap and not snap.get("error"):
-                self.sig_result.emit(snap)
-            elif snap:
-                self.sig_log.emit("[贪恐V2] 本次未出值: %s" % snap.get("error"))
-        except Exception as e:
-            self.sig_log.emit(f"[贪恐V2] 计算异常: {e}")
-        finally:
-            self.sig_done.emit()
-
-
-class SchedWorker(SafeWorker):
-    """后台执行调度任务，避免阻塞 UI。"""
-    sig_log = pyqtSignal(str)
-    sig_done = pyqtSignal()
-
-    def __init__(self, fn, parent=None):
-        super().__init__(parent)
-        self.fn = fn
-
-    def _run(self):
-        try:
-            self.fn()
-        except Exception as e:
-            self.sig_log.emit(f"[ERROR] {e}")
-        self.sig_done.emit()
-
-
-class _AnalysisMonthThread(SafeWorker):
-    sig_done = pyqtSignal(dict)
-    sig_log = pyqtSignal(str)
-    sig_progress = pyqtSignal(int, int, str)
-
-    def __init__(self, scheduler, strategy, year, month, cancel_event,
-                 strategy_hash="", force_overwrite=False,
-                 overwrite_dates=None, archive_root="", parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-        self.strategy = strategy
-        self.year = year
-        self.month = month
-        self.cancel_event = cancel_event
-        self.strategy_hash = strategy_hash
-        self.force_overwrite = force_overwrite
-        self.overwrite_dates = set(overwrite_dates or ())
-        self.archive_root = str(archive_root or "")
-
-    def _run(self):
-        try:
-            _kw = {}
-            if self.archive_root:
-                _kw["archive_root"] = self.archive_root
-            stats = self.scheduler.run_screen_for_month(
-                self.strategy, self.year, self.month,
-                log_callback=lambda m: self.sig_log.emit(m),
-                progress_callback=lambda i, t, d: self.sig_progress.emit(i, t, d),
-                cancel_event=self.cancel_event,
-                strategy_hash=self.strategy_hash,
-                force_overwrite=self.force_overwrite,
-                overwrite_dates=self.overwrite_dates, **_kw)
-        except Exception as e:
-            self.sig_log.emit(f"[\u5206\u6790] \u672c\u6708\u626b\u63cf\u5f02\u5e38: {e}")
-            stats = {
-                "scanned": 0, "total": 0, "skipped": 0,
-                "nontrade": 0, "future": 0, "error": str(e),
-            }
-        self.sig_done.emit(stats)
-
-
-class _AnalysisYearThread(SafeWorker):
-    """年度补缺：逐月调用 run_screen_for_month(补缺)。"""
-
-    sig_done = pyqtSignal(dict)
-    sig_log = pyqtSignal(str)
-    sig_progress = pyqtSignal(int, int, str)
-
-    def __init__(self, scheduler, strategy, year, cancel_event,
-                 strategy_hash="", parent=None):
-        super().__init__(parent)
-        self.scheduler = scheduler
-        self.strategy = strategy
-        self.year = year
-        self.cancel_event = cancel_event
-        self.strategy_hash = strategy_hash
-
-    def _run(self):
-        try:
-            stats = self.scheduler.run_screen_for_year(
-                self.strategy, self.year,
-                log_callback=lambda m: self.sig_log.emit(m),
-                progress_callback=lambda i, t, d: self.sig_progress.emit(i, t, d),
-                cancel_event=self.cancel_event,
-                strategy_hash=self.strategy_hash)
-        except Exception as e:
-            self.sig_log.emit(f"[分析] 年度扫描异常: {e}")
-            stats = {"scanned": 0, "total": 0, "skipped": 0, "nontrade": 0,
-                     "future": 0, "error": str(e)}
-        self.sig_done.emit(stats)
-
-
-class _ExitCleanupWorker(SafeWorker):
-    """托盘退出清理线程：隐藏 UI 后在后台停调度器、等待任务并释放进程池。"""
-
-    def _run(self):
-        parent = self.parent()
-        if parent is None:
-            return
-        try:
-            parent._do_exit_cleanup()
-        except Exception as e:
-            try:
-                parent._log(f"[退出] 清理异常: {e}")
-            except Exception:
-                pass
-
-# ========== SettingsDialog ==========
-
-class _OneClickUpdateWorker(SafeWorker):
-    """一键更新后台线程：本地更新包或远端发布版 → 下载校验 → staging。
-
-    只做「准备」：远端检查、下载校验、解压到 temp/update/staged。真正的文件
-    替换由独立进程完成（engine.updater.spawn_helper）——程序运行中无法替换自身。
-    """
-
-    sig_log = pyqtSignal(str)
-    sig_progress = pyqtSignal(int, int)
-    sig_staged = pyqtSignal(str, str)
-
-    def __init__(self, parent=None, token="", local=False):
-        super().__init__(parent)
-        self._token = str(token or "").strip()
-        self._local = bool(local)
-
-    def _log(self, text):
-        self.sig_log.emit("[更新] " + str(text))
-
-    def _run(self):
-        from engine import updater
-        root = str(ROOT_DIR)
-        if self._local:
-            picked = updater.pick_local_package(
-                os.path.join(root, updater.UPDATES_DIR_NAME), APP_VERSION)
-            if not picked:
-                self._log("updates 文件夹里没有比当前版本更新的更新包")
-                return
-            version, zip_path = picked
-            self._log("使用本地更新包: %s（%s）" % (os.path.basename(zip_path), version))
-        else:
-            if not self._token:
-                self._log("未配置更新令牌，无法自动更新；"
-                          "可把更新包放进 updates 文件夹后用「从本地更新包安装」")
-                return
-            self._log("正在检查最新发布版...")
-            info = updater.check_latest(self._token)
-            if not updater.is_newer(info.version, APP_VERSION):
-                self._log("已是最新版本 %s" % APP_VERSION)
-                return
-            version = info.version
-            name = info.asset_name or ("YouLingV4.1_%s.zip" % version.lstrip("Vv"))
-            zip_path = os.path.join(root, updater.UPDATE_TEMP_REL, name)
-            self._log("发现新版本 %s，开始下载..." % version)
-            updater.download_asset(
-                info.asset_api_url or info.asset_url, zip_path, token=self._token,
-                expected_sha256=info.sha256, expected_size=info.size,
-                progress=lambda done, total: self.sig_progress.emit(done, total))
-
-        staged_dir = os.path.join(root, updater.UPDATE_TEMP_REL, "staged")
-        self._log("校验更新包...")
-        stage = updater.stage_package(zip_path, staged_dir)
-        ready = stage.version or version
-        if not updater.is_newer(ready, APP_VERSION):
-            self._log("更新包版本 %s 不高于当前版本 %s，已忽略" % (ready, APP_VERSION))
-            return
-        self._log("更新包就绪: %s（%d 个文件）" % (ready, len(stage.files)))
-        self.sig_staged.emit(ready, staged_dir)
-
-
-
-# ========== MainWindow ==========
-
-class _StatusWorker(SafeWorker):
-    """后台计算底部状态栏数据，避免 provider 全量扫描阻塞 UI 线程。"""
-    sig_done = pyqtSignal(str)
-
-    def __init__(self, provider, sname, ds_name, running, n_signals, parent=None):
-        super().__init__(parent)
-        self._provider = provider
-        self._sname = sname
-        self._ds_name = ds_name
-        self._running = running
-        self._n_signals = n_signals
-
-    def _run(self):
-        try:
-            latest = self._provider.get_latest_date()
-            n_stocks = len(self._provider.get_stock_list())
-        except Exception:
-            latest, n_stocks = "", 0
-        lines = [
-            f"策略: {self._sname}",
-            f"数据源: {self._ds_name}",
-            f"数据日期: {latest}",
-            f"股票池: {n_stocks} 只",
-            f"定时调度: {'运行中' if self._running else '已停止'}",
-            f"选股结果: {self._n_signals} 只",
-        ]
-        self.sig_done.emit("\n".join(lines))
-
-
-class _OverviewClosedDayWorker(SafeWorker):
-    """补「最近一个已收盘交易日」的概念定稿：官方板块指数快照，2 个请求 ~1.5 秒。
-
-    盘前/非交易日点「刷新」时用：此时 snapshot 会拿到上一交易日的收盘值，
-    直接写 intraday.json 会贴错日期，所以改为把它正确写进 days/{该交易日}.json。
-    """
-
-    sig_done = pyqtSignal(object)
-
-    def __init__(self, svc, parent=None):
-        super().__init__(parent)
-        self._svc = svc
-
-    def _run(self):
-        from engine.concept import compute as ccompute
-        from engine.concept import store as cstore
-        from engine.concept.service import latest_closed_day
-        day = latest_closed_day(datetime.now())
-        if not day:
-            self.sig_done.emit({"skipped": "no_closed_day"})
-            return
-        pct = self._svc.official_index_pct()
-        if not pct:
-            self.sig_done.emit({"error": "官方板块指数取不到（检查 Key / 网络）"})
-            return
-        rows = ccompute.build_rows([b.to_dict() for b in self._svc.registry], {}, pct)
-        cstore.save_day(day, rows, source="fuyao-index",
-                        root=getattr(self._svc, "_root", None))
-        n = sum(1 for r in rows if r.get("pct") is not None)
-        self.sig_done.emit({"day": day, "boards": n})
-
-
-class _OverviewConceptMembersWorker(SafeWorker):
-    """点 Top5 概念 → 后台取该板块的成分股名单 + 每只成分股的当日涨跌幅。"""
-
-    sig_done = pyqtSignal(object)
-
-    def __init__(self, svc, name, name_map=None, parent=None):
-        super().__init__(parent)
-        self._svc = svc
-        self._name = str(name or "")
-        self._name_map = dict(name_map or {})
-
-    def _run(self):
-        try:
-            from engine.concept import compute as cp
-            reg = self._svc.registry
-            board = (reg.by_name() or {}).get(self._name)
-            if board is None:
-                self.sig_done.emit({"name": self._name, "error": "板块目录里没有这个板块"})
-                return
-            # 成分股优先现取同花顺官方最新名单（一次请求 ~0.2 秒）；无 Key/失败用目录里的
-            members, src = [], ""
-            client = getattr(self._svc, "client", None)
-            if client is not None:
-                try:
-                    members = list(client.constituents(board.thscode) or [])
-                    if members:
-                        src = "fuyao"
-                except Exception:
-                    members = []
-            if not members:
-                members = list(board.members or [])
-                src = "catalog" if members else ""
-            if not members:
-                self.sig_done.emit({"name": self._name, "error": "该板块没有成分股数据"})
-                return
-            pct, psrc, _skip = self._svc.pct_for_codes(members)
-            rows = []
-            for m in members:
-                code = cp.norm_code(m)
-                if not code:
-                    continue
-                rows.append({"code": code,
-                             "name": str(self._name_map.get(code) or ""),
-                             "pct": pct.get(code)})
-            # 有涨跌幅的排前（降序）；取不到涨跌幅的不丢，排最后
-            rows.sort(key=lambda r: (r.get("pct") is None, -(r.get("pct") or 0.0)))
-            self.sig_done.emit({"name": self._name, "rows": rows,
-                                "total": len(rows), "source": psrc,
-                                "member_source": src})
-        except Exception as e:
-            self.sig_done.emit({"name": self._name, "error": str(e)})
-
-
-class _AnalysisYearCombo(QComboBox):
-    """分析页年份下拉：近年在上（数据起点 2015），仍提供 value()/setValue() 兼容旧调用。"""
-
-    _MIN_YEAR = 2015
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        cur = datetime.now().year
-        for y in range(cur, self._MIN_YEAR - 1, -1):
-            self.addItem(f"{y}年", y)
-        self.setCurrentIndex(0)
-
-    def value(self) -> int:
-        v = self.currentData()
-        try:
-            return int(v)
-        except (TypeError, ValueError):
-            try:
-                return int(str(self.currentText()).replace("年", ""))
-            except Exception:
-                return datetime.now().year
-
-    def setValue(self, year):
-        y = int(year)
-        idx = self.findData(y)
-        if idx < 0:
-            self.addItem(f"{y}年", y)
-            idx = self.findData(y)
-        self.setCurrentIndex(idx)
-
-
 class MainWindow(QMainWindow):
 
     sig_log = pyqtSignal(str)
@@ -752,6 +183,9 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
         self._task_registry = TaskRegistry()
+        # 分钟任务唯一登记处：bulk=全市场/数据窗口手动, intraday=历史分时自动小补
+        # 旧的 _bg_minute_downloader / _auto_minute_worker 变成兼容属性，不再各自存字段。
+        self._minute_jobs = {}
 
         self._tdx_path = str(saved)
         self._init_provider(str(saved))
@@ -1725,7 +1159,7 @@ class MainWindow(QMainWindow):
         注意：本方法由调度器的工作线程调用，日志必须走 sig_log 信号回主线程，
         不能直接碰 Qt 控件。
         """
-        bg = getattr(self, "_bg_minute_downloader", None)
+        bg = self.minute_job("bulk")
         if bg is None:
             return False
         try:
@@ -1743,7 +1177,7 @@ class MainWindow(QMainWindow):
             s = self._settings
             if not s.value("task/minute_download/enabled", False, type=bool):
                 return False
-            bg = getattr(self, "_bg_minute_downloader", None)
+            bg = self.minute_job("bulk")
             if bg is not None and bg.isRunning():
                 # 被中断的线程还在退出：等它 finished（主线程队列连接）后再补跑，
                 # 避免与它抢同一个下载会话；钩子只挂一次
@@ -1790,7 +1224,7 @@ class MainWindow(QMainWindow):
                 sched._minute_deferred_ui = True
                 self._log("[分钟] 推送优先中，分钟线下载顺延到推送结束后")
                 return
-            bg = getattr(self, "_bg_minute_downloader", None)
+            bg = self.minute_job("bulk")
             if bg is not None and bg.isRunning():
                 self._log("[分钟] 分钟线下载已在后台进行，跳过")
                 return
@@ -1814,23 +1248,18 @@ class MainWindow(QMainWindow):
                                          auto_repair=True, post_audit=audit_after)
 
             def _bg_minute_progress(c, t):
-                if c < 0:
-                    self._log(f"[分钟] 连接数据源... ({-c}%)")
-                    return
-                step = max(t // 20, 1)
-                if c % step == 0 or c == t:
-                    pct = c * 100 // max(t, 1)
-                    bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-                    self._log(f"[分钟] [{bar}] {pct:3d}% {c}/{t}")
+                line = progress_log_line("分钟", c, t)
+                if line:
+                    self._log(line)
 
             w.sig_progress.connect(_bg_minute_progress)
             w.sig_log.connect(lambda m: self._log(m))
 
             # 用主窗口的绑定方法接收（自动排队回主线程），报告里的弹窗才是安全的
             w.sig_finished.connect(self._on_bg_minute_finished)
-            self._bg_minute_downloader = w
+            self._minute_job_set("bulk", w)
             if self._track_task("分钟线下载", kind="minute_download", weight=3, thread=w) is None:
-                self._bg_minute_downloader = None
+                self._minute_job_set("bulk", None)
                 self._log("[分钟] 已有重任务在运行，分钟线下载顺延")
                 return
             w.start()
@@ -1871,14 +1300,9 @@ class MainWindow(QMainWindow):
             w = DownloadWorker(data_dir, mode="smart", start_date="20180101")
 
             def _maint_progress(c, t, code):
-                if c < 0:
-                    self._log(f"[维护] 连接数据源... ({-c}%)")
-                    return
-                step = max(t // 20, 1)
-                if c % step == 0 or c == t:
-                    pct = c * 100 // max(t, 1)
-                    bar = "#" * (pct // 5) + "-" * (20 - pct // 5)
-                    self._log(f"[维护] [{bar}] {pct:3d}% {c}/{t}")
+                line = progress_log_line("维护", c, t)
+                if line:
+                    self._log(line)
 
             w.sig_progress.connect(_maint_progress)
             w.sig_log.connect(lambda m: self._log(m))
@@ -1990,6 +1414,34 @@ class MainWindow(QMainWindow):
                        for t in self._task_registry.active())
         except Exception:
             return False
+
+    # ── 分钟任务状态登记（结构归口）──
+    # 视图/旧代码继续用 _bg_minute_downloader / _auto_minute_worker 读写，
+    # 但背后只存一份 _minute_jobs；新代码用 minute_job(kind) 查询。
+    def minute_job(self, kind):
+        return (getattr(self, "_minute_jobs", None) or {}).get(kind)
+
+    def _minute_job_set(self, kind, worker):
+        jobs = getattr(self, "_minute_jobs", None)
+        if jobs is None:
+            jobs = self._minute_jobs = {}
+        jobs[kind] = worker
+
+    @property
+    def _bg_minute_downloader(self):
+        return self.minute_job("bulk")
+
+    @_bg_minute_downloader.setter
+    def _bg_minute_downloader(self, w):
+        self._minute_job_set("bulk", w)
+
+    @property
+    def _auto_minute_worker(self):
+        return self.minute_job("intraday")
+
+    @_auto_minute_worker.setter
+    def _auto_minute_worker(self, w):
+        self._minute_job_set("intraday", w)
 
     def _track_task(self, name, kind="general", weight=1, thread=None):
         """把后台线程登记进任务注册表；finished 后自动注销（幂等）。
@@ -2215,7 +1667,7 @@ class MainWindow(QMainWindow):
         for attr in ("_holiday_thread", "_l1_warm_thread", "_download_worker",
                      "_worker", "_intraday_worker", "_analysis_scan_thread",
                      "_analysis_month_thread", "_prescreen_worker", "_status_worker",
-                     "_bg_downloader", "_bg_minute_downloader",
+                     "_bg_downloader",
                      "_bg_repair_worker", "_fg_build_worker", "_kline_worker",
                      "_kline_rt_worker", "_fwd_worker", "_rt_overlay_worker"):
             th = getattr(self, attr, None)
@@ -2224,6 +1676,18 @@ class MainWindow(QMainWindow):
                 remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
                 if not self._wait_one_thread(th, remaining_ms):
                     leftover.append(attr)
+        # 分钟任务登记：bulk / intraday（兼容属性 _bg_minute_downloader / _auto_minute_worker
+        # 指向同一份 worker；这里直接按登记取，避免漏等）
+        for _kind in ("bulk", "intraday"):
+            th = self.minute_job(_kind)
+            if th is None or not callable(getattr(th, "isRunning", None)):
+                continue
+            if id(th) in seen:
+                continue
+            seen.add(id(th))
+            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+            if not self._wait_one_thread(th, remaining_ms):
+                leftover.append("minute_" + _kind)
         if leftover:
             self._log(f"[退出] 以下任务未在时限内退出: {'、'.join(leftover)}")
 
@@ -2242,7 +1706,20 @@ class MainWindow(QMainWindow):
                     th.requestInterruption()
                 except Exception:
                     pass
-            return th.wait(timeout_ms)
+            if th.wait(timeout_ms):
+                return True
+            # 退出等待超时：进程型分钟 worker 给子进程 terminate/kill 兜底；其它 QThread 无此方法，行为不变
+            force = getattr(th, "force_stop", None)
+            if callable(force):
+                try:
+                    force()
+                except Exception:
+                    pass
+                try:
+                    return bool(th.wait(2000))
+                except Exception:
+                    return False
+            return False
         except Exception:
             return True
 
@@ -2917,25 +2394,9 @@ class MainWindow(QMainWindow):
         names = self.detector.registered_names()
         show = "eltdx" if "eltdx" in names else (names[0] if names else "")
         if show:
-            src_box = QWidget()
-            src_box.setObjectName("srcBox")
-            src_box.setFixedHeight(bh)
-            sb = QHBoxLayout(src_box)
-            sb.setContentsMargins(12, 0, 12, 0)
-            sb.setSpacing(6)
-            dot = QLabel("●")
-            dot.setToolTip(f"{show}: 未检测")
-            dot.setStyleSheet("color: #8b949e; font-size: 14px; font-weight: bold;")
-            lbl = QLabel(show)
-            lbl.setStyleSheet("font-size: 14px;")
-            self._src_indicators[show] = dot
-            self._src_labels[show] = lbl
-            self._src_box = src_box
-            sb.addWidget(dot)
-            sb.addWidget(lbl)
-        self._src_detect_btn = QPushButton("检测")
-        self._src_detect_btn.setFixedHeight(bh)
-        self._src_detect_btn.clicked.connect(self._on_detect_check)
+            # UI 上已不显示旧数据源灯，但检测状态/旧测试仍需要这个容器
+            self._src_indicators[show] = QLabel("")
+            self._src_labels[show] = QLabel(show)
         self._btn_data = QPushButton("数据")
         self._btn_data.setFixedHeight(bh)
         self._btn_data.clicked.connect(self._on_open_data)
@@ -7809,7 +7270,7 @@ class MainWindow(QMainWindow):
         tried = getattr(self, "_auto_minute_tried", None)
         if tried is None:
             tried = self._auto_minute_tried = set()
-        w = getattr(self, "_auto_minute_worker", None)
+        w = self.minute_job("intraday")
         if w is not None and w.isRunning():
             return
         if key in tried:
@@ -7835,14 +7296,14 @@ class MainWindow(QMainWindow):
                                      use_global_lock=False)   # 小补数不抢全市场下载锁
             w.sig_log.connect(lambda m: self._log("[分时] " + str(m)))
             w.sig_finished.connect(self._on_auto_intraday_minute_done)
-            self._auto_minute_worker = w
+            self._minute_job_set("intraday", w)
             w.start()
         except Exception as e:
             self._log(f"[分时] 自动补分钟数据失败: {e}")
 
     def _abort_auto_intraday_minute(self):
         """用户开始手动分钟线下载时，先停掉自动分时小补数，手动任务优先。"""
-        w = getattr(self, "_auto_minute_worker", None)
+        w = self.minute_job("intraday")
         if w is not None and w.isRunning():
             try:
                 w.abort()
@@ -7852,7 +7313,7 @@ class MainWindow(QMainWindow):
     def _on_auto_intraday_minute_done(self, result):
         """自动补该日分钟数据结束：当前面板若还是这只/这天，就重开一次读本地并显示。"""
         w = self.sender()
-        if w is getattr(self, "_auto_minute_worker", None):
+        if w is self.minute_job("intraday"):
             w.deleteLater()
             self._auto_minute_worker = None
         panel = getattr(self, "_minute_panel", None)

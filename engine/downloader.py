@@ -45,28 +45,35 @@ from engine.daily_history import (missing_ranges, day_file_stats,
 # ══════════════════════════════════════════════════
 _dl_lock = threading.Lock()
 _dl_active = False
+_dl_kind = ""   # 当前下载会话类型："minute"=分钟线，其余=日线/维护等
 _dl_cond = threading.Condition(_dl_lock)
 _dl_waiters = []  # 当前下载会话结束后的回调（去重）
 
 
-def try_acquire_download() -> bool:
-    """尝试获取全局下载会话。非阻塞：已有会话在跑则返回 False。"""
-    global _dl_active
+def try_acquire_download(kind: str = "download") -> bool:
+    """尝试获取全局下载会话。非阻塞：已有会话在跑则返回 False。
+
+    kind 只用于让「本月扫描」区分：分钟线下载不读写日线，可不阻塞月扫描；
+    日线下载/维护(默认 download)仍会阻塞月扫描，避免用半份日线扫出空档归档。
+    """
+    global _dl_active, _dl_kind
     with _dl_lock:
         if _dl_active:
             return False
         _dl_active = True
+        _dl_kind = str(kind or "download")
         return True
 
 
 def release_download() -> None:
     """结束当前下载会话，唤醒等待者并触发挂起回调。"""
-    global _dl_active
+    global _dl_active, _dl_kind
     waiters = []
     with _dl_lock:
         if not _dl_active:
             return
         _dl_active = False
+        _dl_kind = ""
         waiters = list(_dl_waiters)
         _dl_waiters.clear()
         _dl_cond.notify_all()
@@ -81,6 +88,12 @@ def is_download_active() -> bool:
     """是否有下载会话正在运行。"""
     with _dl_lock:
         return _dl_active
+
+
+def get_active_download_kind() -> str:
+    """当前下载会话类型；无线程持锁时返回空串。"""
+    with _dl_lock:
+        return _dl_kind if _dl_active else ""
 
 
 def wait_download_idle(timeout: float = 0.0) -> bool:

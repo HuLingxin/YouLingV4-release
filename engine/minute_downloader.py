@@ -40,6 +40,11 @@ class MinuteDownloader:
         self._connect_failed_until = 0.0
         self._connect_lock = threading.Lock()
         self._plan = None  # 主连接成功后构建的连接计划
+        # 空闲自动加速（默认关，由 MinuteDownloadWorker 按设置启用）
+        self._idle_speed_enabled = False
+        self._idle_busy = 2
+        self._idle_max = 8
+        self._idle_gate = None
 
     def abort(self):
         self._stop.set()
@@ -54,11 +59,28 @@ class MinuteDownloader:
         return False
 
     def _observe_workers(self, label, attempted, failed, timeouts, write_errors=0):
-        """批次结束后更新自适应并发，并输出一条精简日志。"""
+        """批次结束后更新自适应并发，并输出一条精简日志。
+
+        空闲加速开启时有效并发只由 IdleSpeedGate 决定：这里不再改 num_workers
+        和它抢；批次失败/超时只通知闸门短暂回到低速（失败保护）。
+        """
         result = self._worker_controller.observe(
             attempted=attempted, failed=failed,
             timeouts=timeouts, write_errors=write_errors)
         old = result["old"]
+        gate = getattr(self, "_idle_gate", None)
+        if gate is not None and self._idle_speed_enabled:
+            if result.get("action") in ("down", "force_min"):
+                try:
+                    gate.backoff(600.0)
+                except Exception:
+                    pass
+            if result["changed"]:
+                self._log(
+                    f"[自适应并发] {label} 成功/失败/超时/写错 "
+                    f"{attempted - failed}/{failed}/{timeouts}/{write_errors} "
+                    f"-> 并发由空闲闸门控制（建议 {old} -> {result['new']}）")
+            return result
         self.num_workers = self._worker_controller.current
         if result["changed"]:
             self._log(
@@ -69,6 +91,41 @@ class MinuteDownloader:
 
     def _log(self, msg):
         self.on_log("[\u5206\u949f] " + msg)
+
+    def enable_idle_speed(self, enabled=True, busy=2, idle_max=8):
+        """设置空闲自动加速：空闲 8 并发、有键鼠输入/CPU 高时回 2 并发。"""
+        self._idle_speed_enabled = bool(enabled)
+        self._idle_busy = max(1, int(busy or 2))
+        self._idle_max = max(self._idle_busy, int(idle_max or 8))
+
+    def begin_idle_gate(self):
+        """下载期间启动动态并发闸；不改正常断点/下载语义。"""
+        if not self._idle_speed_enabled or self._idle_gate is not None:
+            return
+        try:
+            from engine.idle_speed import IdleSpeedGate
+            gate = IdleSpeedGate(self._idle_busy, self._idle_max,
+                                 on_log=self._log)
+            self._idle_gate = gate
+            gate.start()
+        except Exception:
+            self._idle_gate = None
+
+    def end_idle_gate(self):
+        gate = getattr(self, "_idle_gate", None)
+        self._idle_gate = None
+        if gate is not None:
+            try:
+                gate.close()
+            except Exception:
+                pass
+
+    def _pool_workers(self):
+        n = max(1, int(self.num_workers or 1))
+        if self._idle_speed_enabled:
+            # 线程池要能容纳空闲档；真正并发由闸门控制（平时 2，空闲 8）
+            n = max(n, self._idle_max)
+        return n
 
     def download(self, periods=(1, 15), depth_days=22, start_date="", end_date="",
                  stock_list=None):
@@ -241,7 +298,7 @@ class MinuteDownloader:
             success = skipped = failed = no_data = 0
             self._timeout_failures = 0
             fail_codes = []
-            pool = ThreadPoolExecutor(max_workers=self.num_workers)
+            pool = ThreadPoolExecutor(max_workers=self._pool_workers())
             try:
                 futures = {}
                 for code, mkt in queue:
@@ -315,6 +372,23 @@ class MinuteDownloader:
 
     def _download_one(self, code, market, period, count, start_date="", end_date="",
                       merge_mode="append", replace_dates=None):
+        """空闲加速闸门包住真正的下载；取消/关闭时不再开新任务。"""
+        gate = getattr(self, "_idle_gate", None)
+        if gate is None:
+            return self._download_one_inner(code, market, period, count,
+                                            start_date, end_date,
+                                            merge_mode, replace_dates)
+        if not gate.acquire(self._stop):
+            return "fail"
+        try:
+            return self._download_one_inner(code, market, period, count,
+                                            start_date, end_date,
+                                            merge_mode, replace_dates)
+        finally:
+            gate.release()
+
+    def _download_one_inner(self, code, market, period, count, start_date="", end_date="",
+                            merge_mode="append", replace_dates=None):
         """下载单只分钟线。
 
         merge_mode:
@@ -423,7 +497,7 @@ class MinuteDownloader:
             self.on_progress(0, total)
             # 并行补缺：并发跑任务并逐条回报进度，避免全市场大缺口时
             # 串行数小时且无心跳被看门狗误判中止。
-            pool = ThreadPoolExecutor(max_workers=max(self.num_workers, 1))
+            pool = ThreadPoolExecutor(max_workers=self._pool_workers())
             try:
                 futures = {}
                 for job in jobs:

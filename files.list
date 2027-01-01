@@ -70,6 +70,7 @@ engine/health_check.py
 engine/history_archive.py
 engine/holiday_verify.py
 engine/housekeeping.py
+engine/idle_speed.py
 engine/image_host.py
 engine/index_breadth.py
 engine/industry_fallback.py
@@ -106,6 +107,8 @@ run_rule_backtest.py
 strategies/__init__.py
 ui/__init__.py
 ui/analysis_budget.py
+ui/analysis_widgets.py
+ui/analysis_workers.py
 ui/backtest_dialog.py
 ui/concept_panel.py
 ui/daily_push_panel.py
@@ -124,12 +127,15 @@ ui/maintenance_report.py
 ui/minute_kline_dialog.py
 ui/nav_table.py
 ui/overview_card.py
+ui/overview_workers.py
 ui/plot_settings.py
 ui/safe_worker.py
+ui/scan_workers.py
 ui/search_dialog.py
 ui/settings_dialog.py
 ui/settings_schema.py
 ui/stall_watch.py
+ui/status_worker.py
 ui/strategy_manager_dialog.py
 ui/task_config_dialog.py
 ui/theme/__init__.py
@@ -138,6 +144,7 @@ ui/time_share_chart.py
 ui/timeseries_plot.py
 ui/turnover_view.py
 ui/turnover_worker.py
+ui/update_workers.py
 ui/utils.py
 updates/说明.txt
 一键卸载.bat

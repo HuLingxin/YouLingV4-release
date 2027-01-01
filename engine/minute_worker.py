@@ -126,7 +126,7 @@ class MinuteDownloadWorker(QThread):
         return acc
 
     def run(self):
-        if self._use_global_lock and not try_acquire_download():
+        if self._use_global_lock and not try_acquire_download("minute"):
             self.sig_log.emit("[分钟] 已有下载在进行，本次跳过")
             self.sig_finished.emit({"error": "busy"})
             return
@@ -139,6 +139,15 @@ class MinuteDownloadWorker(QThread):
             # 第1步资源预算：全市场分钟下载最多 2 线程（比原 perf 档低，换 UI 不卡；不影响数据正确性）
             try:
                 self._engine.num_workers = min(int(self._engine.num_workers or 0) or 2, 2)
+            except Exception:
+                pass
+            # 空闲自动加速（设置项默认开）：busy 2；键鼠空闲且 CPU 不高时闸门放到 8
+            try:
+                from engine.app_settings import qsettings
+                _idle_on = bool(qsettings().value(
+                    "task/minute_download/idle_boost", True, type=bool))
+                self._engine.enable_idle_speed(_idle_on, busy=2, idle_max=8)
+                self._engine.begin_idle_gate()
             except Exception:
                 pass
             if self.auto_repair:
@@ -157,6 +166,11 @@ class MinuteDownloadWorker(QThread):
             self.sig_log.emit(f"[分钟] 下载异常: {e}")
             self.sig_finished.emit({"error": str(e)})
         finally:
+            try:
+                if self._engine is not None:
+                    self._engine.end_idle_gate()
+            except Exception:
+                pass
             if self._use_global_lock:
                 release_download()
 

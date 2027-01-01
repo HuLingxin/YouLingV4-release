@@ -49,8 +49,8 @@ def resolve_perf_mode() -> str:
     try:
         from PyQt5.QtCore import QSettings
         from engine.app_settings import INI_FORMAT, INI_PATH
-        from ui.settings_schema import get_setting   # 延迟导入，避免 engine→ui→engine 循环
-        mode = get_setting(QSettings(INI_PATH, INI_FORMAT), "perf_mode")
+        # 引擎层直接读 QSettings，不再反向依赖 ui.settings_schema；取值/默认值与 schema 一致
+        mode = str(QSettings(INI_PATH, INI_FORMAT).value("perf_mode", "自动") or "自动")
         if mode in _PROFILES:
             return mode
     except Exception:
